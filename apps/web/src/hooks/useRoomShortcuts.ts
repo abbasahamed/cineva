@@ -256,6 +256,11 @@ export function useRoomShortcuts({
               document.activeElement.blur();
             }
           }
+          // Same rule as the on-screen play button: without control, playing locally would desync.
+          if (!st.canControl) {
+            showToast('The host controls playback');
+            break;
+          }
           if (st.isActuallyPlaying) {
             handlePause();
             showIndicator('Pause');
