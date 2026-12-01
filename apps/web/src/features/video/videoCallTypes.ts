@@ -35,18 +35,3 @@ export interface VideoPeerDisplayState {
   peerDebugId?: string;
 }
 
-export interface VideoCallControls {
-  isCallActive: boolean;
-  isConnecting: boolean;
-  status: VideoCallConnectionStatus;
-  permissionError: string | null;
-  permissionErrorType: PermissionErrorType | null;
-  localStream: MediaStream | null;
-  remotePeers: Map<string, RemotePeerState>;
-  isMuted: boolean;
-  isCameraOff: boolean;
-  startCall: () => Promise<void>;
-  leaveCall: () => void;
-  toggleMute: () => void;
-  toggleCamera: () => void;
-}
