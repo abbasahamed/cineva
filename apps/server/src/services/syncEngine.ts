@@ -42,6 +42,8 @@ export class SynchronizationEngine {
       playback: {
         ...state,
         position: this.calculateCurrentPosition(roomId, now),
+        // Position is already advanced to `now`; keeping the old timestamp made clients add the elapsed time twice.
+        lastUpdatedAt: now,
       },
       serverTimestamp: now,
     };

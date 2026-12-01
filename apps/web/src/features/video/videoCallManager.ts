@@ -19,6 +19,20 @@ export interface PeerNegotiationState {
   lastIceRestartTime: number;
 }
 
+
+/**
+ * Keeps one track per kind in an assembled remote stream. Renegotiation can deliver a second
+ * transceiver's track of the same kind; tiles render getVideoTracks()[0], so a stale, silent
+ * track left first would show a black tile. A track carrying media (unmuted) always wins.
+ */
+export function setPreferredTrack(stream: MediaStream, track: MediaStreamTrack): void {
+  const sameKind = stream.getTracks().filter((t) => t.kind === track.kind && t !== track);
+  const othersCarryMedia = sameKind.some((t) => !t.muted && t.readyState === 'live');
+  if (track.muted && othersCarryMedia) return;
+  sameKind.forEach((t) => stream.removeTrack(t));
+  if (!stream.getTracks().includes(track)) stream.addTrack(track);
+}
+
 export class VideoCallManager {
   private localStream: MediaStream | null = null;
   private remoteStreams: Map<string, MediaStream> = new Map();
@@ -950,8 +964,8 @@ export class VideoCallManager {
               ? new MediaStream()
               : ({ getTracks: () => [event.track] } as any);
         }
-        if (existing && typeof existing.addTrack === 'function' && !existing.getTracks().includes(event.track)) {
-          existing.addTrack(event.track);
+        if (existing && typeof existing.addTrack === 'function') {
+          setPreferredTrack(existing, event.track);
         }
         if (existing) {
           this.remoteStreams.set(targetParticipantId, existing);
@@ -980,6 +994,9 @@ export class VideoCallManager {
         event.track.onmute = () => this.logAudioDiagnostics('REMOTE_TRACK_MUTED', { peerId: targetParticipantId, trackId: event.track?.id, kind: event.track?.kind });
         event.track.onended = () => this.logAudioDiagnostics('REMOTE_TRACK_ENDED', { peerId: targetParticipantId, trackId: event.track?.id, kind: event.track?.kind });
         event.track.onunmute = () => {
+          // Media started flowing on this track: make it the one tiles render.
+          const current = this.remoteStreams.get(targetParticipantId);
+          if (current && typeof current.addTrack === 'function' && event.track) setPreferredTrack(current, event.track);
           if (import.meta.env.DEV) console.debug('[WebRTC DIAG] TRACK_UNMUTED', {
             peerDebugId,
             remoteParticipantId: targetParticipantId,

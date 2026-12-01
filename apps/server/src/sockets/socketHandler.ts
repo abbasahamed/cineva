@@ -157,6 +157,13 @@ export function setupSocketHandlers(io: SocketIOServer) {
   io.on('connection', (socket: Socket) => {
     const socketData: SocketData = {};
 
+    // A socket removed from its room (kicked or left) may only join again; drop everything else.
+    socket.use(([event], next) => {
+      const roomId = socket.data?.roomId as string | undefined;
+      if (roomId && !socket.rooms.has(roomId) && event !== SOCKET_EVENTS.JOIN_ROOM && event !== SOCKET_EVENTS.PING) return;
+      next();
+    });
+
     // 1. Clock Sync Ping / Pong (High-frequency, lightweight)
     socket.on(SOCKET_EVENTS.PING, (data: ClockSyncPing) => {
       socket.emit(SOCKET_EVENTS.PONG, {
@@ -205,6 +212,9 @@ export function setupSocketHandlers(io: SocketIOServer) {
 
         // Join Socket.io room channel
         socket.join(roomId);
+        // Mirrored on socket.data so other handlers (e.g. kick) can locate this participant's sockets.
+        socket.data.roomId = roomId;
+        socket.data.participantId = joinResult.participant.id;
 
         // Track connected room participant socket for direct signaling
         let roomSockets = roomParticipantSockets.get(roomId);
@@ -497,14 +507,24 @@ export function setupSocketHandlers(io: SocketIOServer) {
         return;
       }
 
-      await roomManager.kickParticipant(socketData.roomId, payload.participantId);
-      cleanVideoParticipant(socketData.roomId, payload.participantId);
-      const participants = await roomManager.getParticipants(socketData.roomId);
+      const roomId = socketData.roomId;
+      const kicked = await roomManager.kickParticipant(roomId, payload.participantId);
+      if (!kicked) return;
+      cleanVideoParticipant(roomId, payload.participantId);
+      roomParticipantSockets.get(roomId)?.delete(payload.participantId);
+      const participants = await roomManager.getParticipants(roomId);
 
-      io.to(socketData.roomId).emit(SOCKET_EVENTS.PARTICIPANT_KICKED, {
-        kickedParticipantId: payload.participantId,
-        participants,
-      });
+      const kickedPayload = { kickedParticipantId: payload.participantId, participants };
+
+      // Evict the kicked user's sockets before broadcasting, so nothing they send is relayed afterwards.
+      const roomSockets = await io.in(roomId).fetchSockets();
+      for (const s of roomSockets) {
+        if (s.data?.participantId !== payload.participantId) continue;
+        s.leave(roomId);
+        s.emit(SOCKET_EVENTS.PARTICIPANT_KICKED, kickedPayload);
+        setTimeout(() => s.disconnect(true), 250);
+      }
+      io.to(roomId).emit(SOCKET_EVENTS.PARTICIPANT_KICKED, kickedPayload);
     });
 
     socket.on(SOCKET_EVENTS.LEAVE_ROOM, async () => {

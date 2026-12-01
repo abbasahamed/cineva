@@ -35,6 +35,8 @@ export class RoomManager {
     }
   }
   private activeTerminationLocks: Map<string, Promise<void>> = new Map();
+  // shortcut: in-memory per-room session bans, lost on restart; persist if kicks must survive restarts.
+  private kickedSessions = new Map<string, Set<string>>();
 
   /** Prunes expired rooms and inactive rooms after the grace period, plus cleans orphaned upload files. */
   async pruneStaleRooms(): Promise<number> {
@@ -483,6 +485,9 @@ export class RoomManager {
     }
 
     const sessionId = input.sessionId || generateSessionId();
+    if (this.kickedSessions.get(room.id)?.has(sessionId)) {
+      throw new Error('You have been removed from this room by the host.');
+    }
 
     // Check if participant already exists with this sessionId in this room
     let participant = await prisma.participant.findUnique({
@@ -594,10 +599,15 @@ export class RoomManager {
   /**
    * Removes/kicks a participant from the room.
    */
-  async kickParticipant(roomId: string, participantId: string) {
-    await prisma.participant.deleteMany({
-      where: { roomId, id: participantId, isHost: false },
-    });
+  async kickParticipant(roomId: string, participantId: string): Promise<boolean> {
+    const target = await prisma.participant.findFirst({ where: { roomId, id: participantId, isHost: false } });
+    if (!target) return false;
+    // Remember the session so the same browser cannot simply rejoin this room.
+    let banned = this.kickedSessions.get(roomId);
+    if (!banned) this.kickedSessions.set(roomId, (banned = new Set()));
+    banned.add(target.sessionId);
+    await prisma.participant.deleteMany({ where: { roomId, id: participantId, isHost: false } });
+    return true;
   }
 
   /**
@@ -708,6 +718,7 @@ export class RoomManager {
       }).catch(() => {});
 
       syncEngine.removeRoom(roomId);
+      this.kickedSessions.delete(roomId);
       await this.cleanupRoomMedia(roomId);
     });
 

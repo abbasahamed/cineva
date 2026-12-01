@@ -188,31 +188,35 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
       }
       video.playbackRate = targetState.playbackRate;
       const delay = Math.max(0, targetState.lastUpdatedAt - estimatedServerNow);
-      const executePlay = () => {
-        if (!videoRef.current || !targetState.isPlaying) return;
-        const playPromise = videoRef.current.play();
-        if (playPromise !== undefined) {
-          playPromise.catch((err) => {
-            console.warn('Autoplay with sound restricted by browser, starting muted and awaiting user interaction:', err);
-            if (videoRef.current) {
-              videoRef.current.muted = true;
-              videoRef.current.play().then(() => {
-                const autoUnmute = () => {
-                  if (videoRef.current) {
-                    videoRef.current.muted = false;
-                  }
-                };
-                window.addEventListener('pointerdown', autoUnmute, { once: true, capture: true });
-                window.addEventListener('keydown', autoUnmute, { once: true, capture: true });
-                window.addEventListener('touchstart', autoUnmute, { once: true, capture: true });
-              }).catch(() => {});
-            }
-          });
-        }
+      const executePlay = (retriesLeft = 2) => {
+        const video = videoRef.current;
+        if (!video || !targetState.isPlaying) return;
+        video.play().catch((err: DOMException) => {
+          const v = videoRef.current;
+          if (!v) return;
+          // AbortError only means a seek/load interrupted play(); retry once the media is ready.
+          if (err?.name === 'AbortError' && retriesLeft > 0) {
+            if (v.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) setTimeout(() => executePlay(retriesLeft - 1), 150);
+            else v.addEventListener('canplay', () => executePlay(retriesLeft - 1), { once: true });
+            return;
+          }
+          if (err?.name !== 'NotAllowedError') return;
+          // Real autoplay block: play muted so sync continues, and ask the viewer to enable sound.
+          v.muted = true;
+          setNeedsUserGesture(true);
+          v.play().catch(() => {});
+          const autoUnmute = () => {
+            if (videoRef.current) videoRef.current.muted = false;
+            setNeedsUserGesture(false);
+          };
+          window.addEventListener('pointerdown', autoUnmute, { once: true, capture: true });
+          window.addEventListener('keydown', autoUnmute, { once: true, capture: true });
+          window.addEventListener('touchstart', autoUnmute, { once: true, capture: true });
+        });
       };
 
       if (delay > 0 && delay <= 200) {
-        setTimeout(executePlay, delay);
+        setTimeout(() => executePlay(), delay);
       } else {
         executePlay();
       }
@@ -236,6 +240,8 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
     };
 
     const onDisconnect = () => {
+      // After kick/end the server closes the socket; keep the final screen instead of "reconnecting".
+      if (isTerminatedRef.current) return;
       setConnectionStatus('reconnecting');
     };
 
@@ -309,6 +315,7 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
       setParticipants(deduped);
       const myId = myParticipantId;
       if (data.kickedParticipantId === myId) {
+        isTerminatedRef.current = true;
         setConnectionStatus('ended');
         setErrorMessage('You have been removed from this room by the host.');
       }
@@ -780,6 +787,7 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
     setNeedsUserGesture(false);
     const video = videoRef.current;
     if (video) {
+      video.muted = false;
       applyPlaybackToVideo(latestPlaybackRef.current);
     }
   }, [applyPlaybackToVideo]);

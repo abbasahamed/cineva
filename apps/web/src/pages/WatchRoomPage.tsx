@@ -731,6 +731,7 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
   isHost,
   canControl,
   connectionStatus,
+  needsUserGesture,
   rtt,
   handlePlay,
   handlePause,
@@ -742,6 +743,7 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
   handleEndRoom,
   handleLeaveRoom,
   handleMediaRetry,
+  handleUserGestureStart,
   handleUploadSubtitle,
 }) => {
   const navigate = useNavigate();
@@ -2461,6 +2463,22 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
                     }}
                   />
                 </div>
+              )}
+
+              {needsUserGesture && (
+                <button
+                  type="button"
+                  className="b gl"
+                  data-controls="true"
+                  aria-label="Tap to enable sound"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleUserGestureStart();
+                  }}
+                  style={{ position: "absolute", left: "50%", bottom: "96px", transform: "translateX(-50%)", zIndex: 30 }}
+                >
+                  🔊 Tap to enable sound
+                </button>
               )}
 
               {/* Top Video Overlay Bar */}

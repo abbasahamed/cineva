@@ -94,6 +94,9 @@ describe('SynchronizationEngine Unit Tests', () => {
     expect(snapshot.playback.isPlaying).toBe(true);
     expect(snapshot.playback.position).toBeCloseTo(125.0, 2);
     expect(snapshot.serverTimestamp).toBe(guestJoinTime);
+    // Regression: clients extrapolate from lastUpdatedAt, so it must match the advanced position.
+    expect(snapshot.playback.lastUpdatedAt).toBe(guestJoinTime);
+    expect(calculateExpectedPosition(snapshot.playback, guestJoinTime + 3000)).toBeCloseTo(128.0, 2);
   });
 
   it('should satisfy Section 25 Deterministic Synchronization progression test', () => {
