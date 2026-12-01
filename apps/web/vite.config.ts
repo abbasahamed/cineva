@@ -4,6 +4,20 @@ import path from "path";
 
 export default defineConfig({
   plugins: [react()],
+  build: {
+    // hls.js alone is ~590 kB minified (185 kB gzip) and is required for playback.
+    chunkSizeWarningLimit: 650,
+    rollupOptions: {
+      output: {
+        // Separate long-lived vendor chunks so app updates don't re-download the video engine.
+        manualChunks: {
+          hls: ["hls.js"],
+          react: ["react", "react-dom", "react-router-dom"],
+          socket: ["socket.io-client"],
+        },
+      },
+    },
+  },
   resolve: {
     alias: {
       "@cineva/shared": path.resolve(__dirname, "../../packages/shared/src/index.ts"),

@@ -192,7 +192,6 @@ export const SOCKET_EVENTS = {
   ROOM_END: 'room:end',
   MEDIA_RETRY: 'media:retry',
   CHAT_SEND: 'chat:send',
-  SUBTITLE_UPDATE: 'room:subtitleUpdate',
   PING: 'sync:ping',
 
   // Server -> Client
@@ -200,6 +199,8 @@ export const SOCKET_EVENTS = {
   ROOM_NOT_FOUND: 'room:notFound',
   ROOM_ENDED: 'room:ended',
   ROOM_CANCELLED: 'room:cancelled',
+  HOST_AWAY: 'host:away',
+  HOST_BACK: 'host:back',
   PARTICIPANT_JOINED: 'participant:joined',
   PARTICIPANT_LEFT: 'participant:left',
   PARTICIPANT_KICKED: 'participant:kicked',
@@ -207,7 +208,6 @@ export const SOCKET_EVENTS = {
   PLAYBACK_ACTIVITY: 'playback:activity',
   CHAT_MESSAGE: 'chat:message',
   CHAT_HISTORY: 'chat:history',
-  SUBTITLE_STATE: 'room:subtitleState',
   PONG: 'sync:pong',
   ERROR: 'system:error',
   MEDIA_PROCESSING: 'media:processing',
@@ -306,7 +306,7 @@ export const CreateRoomSchema = z.object({
     .optional()
     .transform((val) => (val && val.trim().length > 0 ? val.trim() : 'Watch Room')),
   mediaTitle: z.string().trim().max(100).optional(),
-  allowGuestControl: z.boolean().default(true),
+  allowGuestControl: z.boolean().default(false),
 });
 
 export type CreateRoomInput = z.input<typeof CreateRoomSchema>;
@@ -326,7 +326,7 @@ export const SendChatMessageSchema = z.object({
 export type SendChatMessageInput = z.infer<typeof SendChatMessageSchema>;
 
 export const SeekPayloadSchema = z.object({
-  position: z.number().min(0, 'Position cannot be negative'),
+  position: z.number().min(0, 'Position cannot be negative').max(48 * 60 * 60, 'Position is out of range'),
 });
 
 export const RatePayloadSchema = z.object({

@@ -6,6 +6,12 @@ import { CreateRoomSchema, JoinRoomSchema } from '@cineva/shared';
 import { logger } from '../utils/logger.js';
 
 const router = Router();
+
+// Expected failures (4xx) explain themselves; unexpected ones never leak internals in production.
+function publicError(err: any, status: number, fallback: string): string {
+  if (status < 500 || process.env.NODE_ENV !== 'production') return err?.message || fallback;
+  return fallback;
+}
 const sampleMediaLocks = new Set<string>();
 
 // POST /api/rooms - Create Room
@@ -21,19 +27,23 @@ router.post('/', async (req: Request, res: Response) => {
     res.status(201).json(result);
   } catch (err: any) {
     const status = typeof err.statusCode === 'number' ? err.statusCode : 500;
-    res.status(status).json({ error: err.message || 'Failed to create room' });
+    res.status(status).json({ error: publicError(err, status, 'Failed to create room') });
   }
 });
 
 // POST /api/rooms/demo - Create Demo Room
 router.post('/demo', async (req: Request, res: Response) => {
   try {
-    const displayName = req.body?.displayName || 'Host';
-    const result = await roomManager.createDemoRoom(displayName);
+    const parsed = CreateRoomSchema.shape.displayName.safeParse(req.body?.displayName ?? 'Host');
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0].message });
+      return;
+    }
+    const result = await roomManager.createDemoRoom(parsed.data);
     res.status(201).json(result);
   } catch (err: any) {
     const status = typeof err.statusCode === 'number' ? err.statusCode : 500;
-    res.status(status).json({ error: err.message || 'Failed to create demo room' });
+    res.status(status).json({ error: publicError(err, status, 'Failed to create demo room') });
   }
 });
 
@@ -84,7 +94,7 @@ router.post('/:roomCode/sample-media', async (req: Request, res: Response) => {
     }
   } catch (err: any) {
     const status = typeof err.statusCode === 'number' ? err.statusCode : 500;
-    res.status(status).json({ error: err.message || 'Failed to attach sample media' });
+    res.status(status).json({ error: publicError(err, status, 'Failed to attach sample media') });
   }
 });
 

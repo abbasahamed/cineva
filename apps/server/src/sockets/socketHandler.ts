@@ -46,7 +46,6 @@ export function setupSocketHandlers(io: SocketIOServer) {
   const playbackActivityRateLimit = new Map<string, { count: number; resetTime: number }>();
   const disconnectTimers = new Map<string, NodeJS.Timeout>();
   const pendingSeeks = new Map<string, PendingSeek>();
-  const roomSubtitles = new Map<string, { filename: string; vttContent: string }>();
 
   interface ActiveVideoParticipant {
     socketId: string;
@@ -75,6 +74,19 @@ export function setupSocketHandlers(io: SocketIOServer) {
     record.count += 1;
     videoSignalingRateLimit.set(socketId, record);
     return record.count <= 100;
+  };
+
+  // Small per-socket budgets for cheap-but-spammable events (clock pings, title edits).
+  const eventBudgets = new Map<string, { count: number; resetTime: number }>();
+  const withinBudget = (key: string, max: number, windowMs: number): boolean => {
+    const now = Date.now();
+    const record = eventBudgets.get(key);
+    if (!record || now > record.resetTime) {
+      eventBudgets.set(key, { count: 1, resetTime: now + windowMs });
+      return true;
+    }
+    record.count += 1;
+    return record.count <= max;
   };
 
   const cleanVideoParticipant = (roomId: string, participantId: string) => {
@@ -166,6 +178,8 @@ export function setupSocketHandlers(io: SocketIOServer) {
 
     // 1. Clock Sync Ping / Pong (High-frequency, lightweight)
     socket.on(SOCKET_EVENTS.PING, (data: ClockSyncPing) => {
+      // Clients ping every 2.5s; 20 per 10s leaves ample room for reconnect bursts.
+      if (!withinBudget(`ping:${socket.id}`, 20, 10000)) return;
       socket.emit(SOCKET_EVENTS.PONG, {
         clientTime: data.clientTime,
         serverTime: Date.now(),
@@ -208,6 +222,7 @@ export function setupSocketHandlers(io: SocketIOServer) {
         if (disconnectTimers.has(timerKey)) {
           clearTimeout(disconnectTimers.get(timerKey)!);
           disconnectTimers.delete(timerKey);
+          if (joinResult.participant.isHost) io.to(roomId).emit(SOCKET_EVENTS.HOST_BACK, {});
         }
 
         // Join Socket.io room channel
@@ -231,12 +246,6 @@ export function setupSocketHandlers(io: SocketIOServer) {
         const snapshot = await roomManager.getRoomSnapshot(roomId, joinResult.sessionId);
         if (snapshot) {
           socket.emit(SOCKET_EVENTS.ROOM_STATE, snapshot);
-        }
-
-        // Send current room subtitle if any
-        const currentSubtitle = roomSubtitles.get(roomId);
-        if (currentSubtitle) {
-          socket.emit(SOCKET_EVENTS.SUBTITLE_STATE, currentSubtitle);
         }
 
         // Send current active video participants in room to joining user
@@ -464,6 +473,7 @@ export function setupSocketHandlers(io: SocketIOServer) {
 
     socket.on(SOCKET_EVENTS.ROOM_UPDATE_TITLE, async (payload: unknown) => {
       if (!socketData.roomId || !socketData.sessionId) return;
+      if (!withinBudget(`title:${socket.id}`, 5, 10000)) return;
       const parsed = UpdateMediaTitleSchema.safeParse(payload);
       if (!parsed.success) return;
 
@@ -478,26 +488,6 @@ export function setupSocketHandlers(io: SocketIOServer) {
       io.to(socketData.roomId).emit('room:updated', { room: roomInfo });
     });
 
-    socket.on(SOCKET_EVENTS.SUBTITLE_UPDATE, async (payload: { filename?: string; vttContent?: string }) => {
-      if (!socketData.roomId || !socketData.sessionId || !payload || typeof payload.vttContent !== 'string') return;
-      // Cap at 1MB to prevent abuse
-      if (payload.vttContent.length > 1024 * 1024) return;
-      // Subtitles change what everyone sees, so they follow the same rule as playback control.
-      const canControl = socketData.isHost ? true : (await roomManager.canControlPlayback(socketData.roomId, socketData.sessionId).catch(() => false));
-      // Guests without control still see their own local subtitles; only the broadcast is skipped.
-      if (!canControl) return;
-      const subData = {
-        filename: (typeof payload.filename === 'string' ? payload.filename : 'Subtitles.srt').slice(0, 200),
-        vttContent: payload.vttContent,
-      };
-      roomSubtitles.set(socketData.roomId, subData);
-      io.to(socketData.roomId).emit(SOCKET_EVENTS.SUBTITLE_STATE, subData);
-      logger.info('ROOM_SUBTITLE_UPDATED', {
-        roomId: socketData.roomId,
-        filename: subData.filename,
-        by: socketData.displayName,
-      });
-    });
 
     socket.on(SOCKET_EVENTS.ROOM_KICK_PARTICIPANT, async (payload: { participantId: string }) => {
       if (!socketData.roomId || !socketData.sessionId || !payload?.participantId) return;
@@ -539,7 +529,6 @@ export function setupSocketHandlers(io: SocketIOServer) {
           clearTimeout(disconnectTimers.get(timerKey)!);
           disconnectTimers.delete(timerKey);
         }
-        roomSubtitles.delete(roomId);
         roomVideoParticipants.delete(roomId);
         await roomManager.endRoom(roomId);
         logger.roomEnded(roomId);
@@ -551,7 +540,6 @@ export function setupSocketHandlers(io: SocketIOServer) {
         const participants = await roomManager.getParticipants(roomId);
         const remainingOnline = participants.filter((p) => p.isOnline);
         if (remainingOnline.length === 0) {
-          roomSubtitles.delete(roomId);
           roomVideoParticipants.delete(roomId);
           await roomManager.endRoom(roomId);
           logger.roomEnded(roomId);
@@ -590,16 +578,15 @@ export function setupSocketHandlers(io: SocketIOServer) {
         disconnectTimers.delete(timerKey);
       }
 
-      roomSubtitles.delete(socketData.roomId);
 
       roomVideoParticipants.delete(socketData.roomId);
       await roomManager.endRoom(socketData.roomId);
       await prisma.room.delete({ where: { id: socketData.roomId } }).catch(() => {});
       logger.roomEnded(socketData.roomId);
+      // One event only: sending ROOM_ENDED as well showed guests two different "ended" messages.
       io.to(socketData.roomId).emit(SOCKET_EVENTS.ROOM_CANCELLED, {
-        message: 'The host has left the room. This screening has ended.',
+        message: 'The host ended the screening.',
       });
-      io.to(socketData.roomId).emit(SOCKET_EVENTS.ROOM_ENDED, { message: 'The host has ended this watch room.' });
     });
 
     // Media Retry: host requests re-processing of current failed media
@@ -866,6 +853,8 @@ export function setupSocketHandlers(io: SocketIOServer) {
       chatRateLimit.delete(socket.id);
       playbackActivityRateLimit.delete(socket.id);
       videoSignalingRateLimit.delete(socket.id);
+      eventBudgets.delete(`ping:${socket.id}`);
+      eventBudgets.delete(`title:${socket.id}`);
       if (!socketData.roomId || !socketData.sessionId) return;
 
       const roomId = socketData.roomId;
@@ -904,6 +893,8 @@ export function setupSocketHandlers(io: SocketIOServer) {
 
       // Set grace-period timer before marking offline (2s for guests so audience list updates promptly on tab close)
       const gracePeriod = isHostSocket ? CONFIG.ROOM_GRACE_PERIOD_MS : 2000;
+      // Let guests know why nobody is controlling playback, and how long until the room closes.
+      if (isHostSocket) socket.to(roomId).emit(SOCKET_EVENTS.HOST_AWAY, { graceMs: gracePeriod });
       const timer = setTimeout(async () => {
         try {
           // If session reconnected while timer was waiting, skip disconnect handling
@@ -944,7 +935,6 @@ export function setupSocketHandlers(io: SocketIOServer) {
           if (isHostSocket) {
             const isStillHost = await roomManager.isHost(roomId, sessionId).catch(() => false);
             if (isStillHost) {
-              roomSubtitles.delete(roomId);
               roomVideoParticipants.delete(roomId);
               await roomManager.endRoom(roomId).catch(() => {});
               io.to(roomId).emit(SOCKET_EVENTS.ROOM_CANCELLED, {
@@ -955,7 +945,6 @@ export function setupSocketHandlers(io: SocketIOServer) {
           } else {
             const anyRemaining = participants.some((p) => p.isOnline);
             if (!anyRemaining) {
-              roomSubtitles.delete(roomId);
               roomVideoParticipants.delete(roomId);
               await roomManager.endRoom(roomId).catch(() => {});
               logger.roomEnded(roomId);

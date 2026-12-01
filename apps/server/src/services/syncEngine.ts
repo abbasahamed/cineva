@@ -1,5 +1,9 @@
 import { PlaybackState } from '@cineva/shared';
 
+// No film is longer than this; anything larger is a bogus client value.
+export const MAX_POSITION_SECONDS = 48 * 60 * 60;
+const clampPosition = (p: number) => Math.min(MAX_POSITION_SECONDS, Math.max(0, p));
+
 export class SynchronizationEngine {
   private roomStates: Map<string, PlaybackState> = new Map();
 
@@ -57,7 +61,7 @@ export class SynchronizationEngine {
     
     // If client supplied a position (e.g. Host clicked play at specific position), update position
     const currentPosition = Number.isFinite(clientReportedPosition)
-      ? Math.max(0, clientReportedPosition as number)
+      ? clampPosition(clientReportedPosition as number)
       : this.calculateCurrentPosition(roomId, now);
 
     state.isPlaying = true;
@@ -79,7 +83,7 @@ export class SynchronizationEngine {
     const state = this.getOrCreateState(roomId);
 
     const currentPosition = Number.isFinite(clientReportedPosition)
-      ? Math.max(0, clientReportedPosition as number)
+      ? clampPosition(clientReportedPosition as number)
       : this.calculateCurrentPosition(roomId, now);
 
     state.isPlaying = false;
@@ -96,7 +100,7 @@ export class SynchronizationEngine {
   seek(roomId: string, newPosition: number, now: number = Date.now()): PlaybackState {
     const state = this.getOrCreateState(roomId);
 
-    state.position = Math.max(0, newPosition);
+    state.position = clampPosition(newPosition);
     state.lastUpdatedAt = now;
     state.version += 1;
 
@@ -122,6 +126,19 @@ export class SynchronizationEngine {
   /**
    * Clean up state on room end.
    */
+  /**
+   * A new movie starts paused at 0:00. The version keeps increasing so clients never treat the
+   * reset as a stale update from before the change.
+   */
+  resetForNewMedia(roomId: string, now: number = Date.now()): PlaybackState {
+    const state = this.getOrCreateState(roomId);
+    state.isPlaying = false;
+    state.position = 0;
+    state.lastUpdatedAt = now;
+    state.version += 1;
+    return { ...state };
+  }
+
   removeRoom(roomId: string): void {
     this.roomStates.delete(roomId);
   }

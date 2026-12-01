@@ -1,7 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { socketService } from '../services/socket.js';
 import { abortRoom } from '../services/api.js';
-import { srtToVtt } from '../utils/subtitleUtils.js';
 import {
   PlaybackState,
   RoomInfo,
@@ -51,7 +50,8 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
   const [isHost, setIsHost] = useState<boolean>(false);
   const [canControl, setCanControl] = useState<boolean>(false);
   const [needsUserGesture, setNeedsUserGesture] = useState<boolean>(false);
-  const [subtitleState, setSubtitleState] = useState<{ url: string; filename: string } | null>(null);
+  // Epoch ms when the room closes if the disconnected host does not return; null while the host is present.
+  const [hostAwayUntil, setHostAwayUntil] = useState<number | null>(null);
   const [rtt, setRtt] = useState<number>(0);
 
   // Authoritative playback state
@@ -381,24 +381,13 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
       setChatMessages((prev) => [...prev, decodeChatMessage(message)].slice(-MAX_CHAT_MESSAGES));
     };
 
+    const onHostAway = (data: { graceMs: number }) => {
+      setHostAwayUntil(Date.now() + (Number(data?.graceMs) || 0));
+    };
+    const onHostBack = () => setHostAwayUntil(null);
+
     const onChatHistory = (history: ChatMessage[]) => {
       setChatMessages(history.map(decodeChatMessage).slice(-MAX_CHAT_MESSAGES));
-    };
-
-    const onSubtitleState = (data: { filename: string; vttContent: string }) => {
-      try {
-        if (!data || !data.vttContent) return;
-        const vttBlob = new Blob([data.vttContent], { type: 'text/vtt' });
-        const url = URL.createObjectURL(vttBlob);
-        setSubtitleState((prev) => {
-          if (prev?.url) {
-            URL.revokeObjectURL(prev.url);
-          }
-          return { url, filename: data.filename || 'Subtitles.srt' };
-        });
-      } catch (err) {
-        console.warn('Failed to parse incoming room subtitles:', err);
-      }
     };
 
     const onError = (data: { message: string }) => {
@@ -519,7 +508,8 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
     socket.on(SOCKET_EVENTS.ROOM_NOT_FOUND, onRoomNotFound);
     socket.on(SOCKET_EVENTS.CHAT_MESSAGE, onChatMessage);
     socket.on(SOCKET_EVENTS.CHAT_HISTORY, onChatHistory);
-    socket.on(SOCKET_EVENTS.SUBTITLE_STATE, onSubtitleState);
+    socket.on(SOCKET_EVENTS.HOST_AWAY, onHostAway);
+    socket.on(SOCKET_EVENTS.HOST_BACK, onHostBack);
     socket.on(SOCKET_EVENTS.MEDIA_PROCESSING, onMediaProcessing);
     socket.on(SOCKET_EVENTS.MEDIA_PROGRESS, onMediaProgress);
     socket.on(SOCKET_EVENTS.MEDIA_READY, onMediaReady);
@@ -545,7 +535,8 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
       socket.off(SOCKET_EVENTS.ROOM_NOT_FOUND, onRoomNotFound);
       socket.off(SOCKET_EVENTS.CHAT_MESSAGE, onChatMessage);
       socket.off(SOCKET_EVENTS.CHAT_HISTORY, onChatHistory);
-      socket.off(SOCKET_EVENTS.SUBTITLE_STATE, onSubtitleState);
+      socket.off(SOCKET_EVENTS.HOST_AWAY, onHostAway);
+      socket.off(SOCKET_EVENTS.HOST_BACK, onHostBack);
       socket.off(SOCKET_EVENTS.MEDIA_PROCESSING, onMediaProcessing);
       socket.off(SOCKET_EVENTS.MEDIA_PROGRESS, onMediaProgress);
       socket.off(SOCKET_EVENTS.MEDIA_READY, onMediaReady);
@@ -684,7 +675,7 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
 
     if (process.env.NODE_ENV !== 'production') {
       if (import.meta.env.DEV) console.debug('LOCAL_SEEK:', {
-        from: video ? video.currentTime : playback.position,
+        from: video ? video.currentTime : latestPlaybackRef.current.position,
         to: targetPos,
       });
     }
@@ -723,7 +714,7 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
     latestPlaybackRef.current = newPlaybackState;
 
     socketService.emitSeek(targetPos);
-  }, [room?.media?.duration, playback.position]);
+  }, [room?.media?.duration]);
 
   const handleLocalScrubPreview = useCallback((previewPosition: number) => {
     isSeekingLocallyRef.current = true;
@@ -792,33 +783,6 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
     }
   }, [applyPlaybackToVideo]);
 
-  const handleUploadSubtitle = useCallback(async (file: File) => {
-    try {
-      const rawText = await file.text();
-      const vttContent = srtToVtt(rawText);
-      const vttBlob = new Blob([vttContent], { type: 'text/vtt' });
-      const url = URL.createObjectURL(vttBlob);
-
-      setSubtitleState((prev) => {
-        if (prev?.url) {
-          URL.revokeObjectURL(prev.url);
-        }
-        return { url, filename: file.name };
-      });
-
-      // Broadcast to room members so everyone sees subtitles
-      const socket = socketService.getSocket();
-      if (socket && socket.connected) {
-        socket.emit(SOCKET_EVENTS.SUBTITLE_UPDATE, {
-          filename: file.name,
-          vttContent,
-        });
-      }
-    } catch (err) {
-      console.error('Failed to process subtitle file:', err);
-    }
-  }, []);
-
   return {
     myParticipantId,
     videoRef,
@@ -827,12 +791,12 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
     applyPlaybackToVideo,
     participants,
     chatMessages,
-    subtitleState,
     isHost,
     canControl,
     connectionStatus,
     errorMessage,
     needsUserGesture,
+    hostAwayUntil,
     rtt,
     handlePlay,
     handlePause,
@@ -847,6 +811,5 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
     handleLeaveRoom,
     handleMediaRetry,
     handleUserGestureStart,
-    handleUploadSubtitle,
   };
 }

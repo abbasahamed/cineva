@@ -317,6 +317,24 @@ export async function shareRoomInviteOnWhatsApp(roomCode: string): Promise<strin
  * Cross-browser clipboard copy with fallback to execCommand('copy').
  * Returns true if copied successfully, false on error.
  */
+/**
+ * Copies text that is still being resolved (e.g. a freshly verified invite URL).
+ * The clipboard write starts synchronously inside the click via a promised ClipboardItem, so
+ * Safari keeps the user gesture even though the URL arrives after a network round trip.
+ */
+export async function copyFromPromise(textPromise: Promise<string>): Promise<boolean> {
+  if (typeof ClipboardItem !== 'undefined' && typeof navigator !== 'undefined' && navigator.clipboard?.write) {
+    try {
+      const blob = textPromise.then((text) => new Blob([text], { type: 'text/plain' }));
+      await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]);
+      return true;
+    } catch {
+      // Fall back below (also re-surfaces a rejected textPromise to the caller).
+    }
+  }
+  return copyToClipboard(await textPromise);
+}
+
 export async function copyToClipboard(text: string): Promise<boolean> {
   if (!text) return false;
 

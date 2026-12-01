@@ -41,6 +41,9 @@ interface VideoProviderProps {
   children: React.ReactNode;
 }
 
+// Browsers only expose microphone/camera on https or localhost; the Wi-Fi (http://192.168…) link is neither.
+const INSECURE_LINK_MESSAGE = 'Voice and video need the secure https link. Ask the host for the public invite link.';
+
 export const VideoProvider: React.FC<VideoProviderProps> = ({
   currentParticipantId,
   currentDisplayName,
@@ -179,6 +182,10 @@ export const VideoProvider: React.FC<VideoProviderProps> = ({
       return;
     }
 
+    if (!window.isSecureContext) {
+      setPermissionError(INSECURE_LINK_MESSAGE);
+      return;
+    }
     if (!VideoCallManager.isSupported()) {
       setPermissionError('[NotSupportedError] WebRTC camera video is not supported in this browser.');
       return;
@@ -243,6 +250,10 @@ export const VideoProvider: React.FC<VideoProviderProps> = ({
       setIsMuted(true);
       socketService.emitVideoStateUpdate({ isMuted: true, isCameraOff: !isCameraOn });
     } else {
+      if (!window.isSecureContext) {
+        setPermissionError(INSECURE_LINK_MESSAGE);
+        return;
+      }
       hasUserMutedExplicitlyRef.current = false;
       try {
         await mgr.enableMic();

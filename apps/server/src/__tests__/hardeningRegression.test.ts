@@ -7,6 +7,7 @@ import { prisma } from "../db.js";
 import { roomManager } from "../services/roomManager.js";
 import { parseByteRange } from "../services/mediaStorage.js";
 import { syncEngine } from "../services/syncEngine.js";
+import { isAllowedOrigin } from "../utils/originPolicy.js";
 import { CONFIG } from "../config.js";
 
 const tempDir = path.join(CONFIG.MEDIA_STORAGE_PATH, "temp");
@@ -103,5 +104,46 @@ describe("Hardening regressions", () => {
     const paused = syncEngine.pause(roomId, NaN, 2_000);
     expect(Number.isFinite(paused.position)).toBe(true);
     syncEngine.removeRoom(roomId);
+  });
+
+  it("allows the host's own localhost origin in every mode, but not other local ports", () => {
+    const original = CONFIG.NODE_ENV;
+    (CONFIG as any).NODE_ENV = "production";
+    try {
+      expect(isAllowedOrigin(`http://localhost:${CONFIG.PORT}`)).toBe(true);
+      expect(isAllowedOrigin(`http://127.0.0.1:${CONFIG.PORT}`)).toBe(true);
+      expect(isAllowedOrigin("http://localhost:5555")).toBe(false);
+      expect(isAllowedOrigin("https://evil.example")).toBe(false);
+    } finally {
+      (CONFIG as any).NODE_ENV = original;
+    }
+  });
+
+  it("a new movie resets playback to 0:00, paused, with a higher version", () => {
+    const roomId = `reset_${Date.now()}`;
+    const playing = syncEngine.play(roomId, 42, 1, 1_000);
+    const reset = syncEngine.resetForNewMedia(roomId, 2_000);
+    expect(reset).toMatchObject({ isPlaying: false, position: 0, lastUpdatedAt: 2_000 });
+    expect(reset.version).toBeGreaterThan(playing.version);
+    syncEngine.removeRoom(roomId);
+  });
+
+  it("clamps absurd playback positions", () => {
+    const roomId = `clamp_${Date.now()}`;
+    expect(syncEngine.play(roomId, 1e12, 1, 1_000).position).toBeLessThanOrEqual(48 * 3600);
+    expect(syncEngine.seek(roomId, 1e12, 2_000).position).toBeLessThanOrEqual(48 * 3600);
+    syncEngine.removeRoom(roomId);
+  });
+
+  it("demo room rejects invalid display names instead of crashing", async () => {
+    const asObject = await request(app).post("/api/rooms/demo").send({ displayName: { $gt: "" } });
+    expect(asObject.status).toBe(400);
+    const tooLong = await request(app).post("/api/rooms/demo").send({ displayName: "x".repeat(500) });
+    expect(tooLong.status).toBe(400);
+  });
+
+  it("returns 404 (not a broken 200) for media directories and blocked paths", async () => {
+    expect((await request(app).get("/media/demo/")).status).toBe(404);
+    expect((await request(app).get("/media/%2Fetc%2Fpasswd")).status).toBe(404);
   });
 });

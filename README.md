@@ -222,14 +222,14 @@ npm run dev:web
 
 ### Hosting a Watch Party
 
-1. **Start the Service**: Run `npm run dev` for local network watch parties, or `npm run start:share` to host for remote friends across the Internet.
-2. **Open the Application**: Navigate to `http://localhost:5173` (or your public tunnel URL) in your browser.
+1. **Start the Service**: Run `npm run start:share` to host friends anywhere on the Internet (or `npm run dev` while developing).
+2. **Open the Application on your Mac**: open the **"You (host)"** address printed by `start:share` (`http://localhost:4000/create`). Your movie then plays straight from your disk instead of travelling out through the tunnel and back. Use `http://localhost:5173` when running `npm run dev`.
 3. **Create a Watch Room**: Click **Create room**, enter your display name (e.g., "Abbas"), and optionally enter a room title.
 4. **Select Media**:
    - Drag and drop your video file (MP4, WebM, MKV, MOV up to 15 GB).
    - Alternatively, click **Or use sample HD demo video** to test immediately with the included sample trailer.
 5. **Prepare Media**: Click **Create Room**. The backend validates the video format and stages it for streaming.
-6. **Invite Friends**: Copy the generated invite link or click the WhatsApp share button.
+6. **Invite Friends**: Copy the generated invite link or click the WhatsApp share button. Invite links always use the public tunnel address, even though you are watching on `localhost`.
 7. **Enter Theater**: Click **Enter Theater** to enter the cinema room. Use the playbar to play, pause, or seek. All connected guests will follow your actions automatically.
 
 ### Joining as a Guest
@@ -259,7 +259,22 @@ When running `npm run start:share`, CINEVA establishes a public tunnel:
 - **Primary**: Cloudflare Quick Tunnels (`https://*.trycloudflare.com`).
 - **Fallback**: Pinggy SSH Tunnels (`https://*.free.pinggy.net`).
 
-Tunnels forward encrypted HTTPS/WSS traffic directly to your local port 4000. Tunnel intermediaries provide transport connectivity and transit packet buffering; no persistent video files or user databases are stored on intermediary servers. Note that free tunnel sessions are ephemeral (free Pinggy tunnels expire after 60 minutes).
+Tunnels forward encrypted HTTPS/WSS traffic directly to your local port 4000. Tunnel intermediaries provide transport connectivity and transit packet buffering; no persistent video files or user databases are stored on intermediary servers.
+
+**If the banner says "Using the free Pinggy fallback"**, your network could not reach Cloudflare (usually your router's DNS cannot resolve `api.trycloudflare.com`). The Pinggy fallback works, but:
+- guests first see a Pinggy "Enter site" page, and your public IP address is visible in the link;
+- free Pinggy links expire after about 60 minutes. When the link changes, CINEVA shows you a notice; open **Invite** and send the new link.
+
+For a stable Cloudflare link, run `CINEVA_FIX_DNS=1 npm run start:share` on macOS (it switches Wi-Fi DNS to 1.1.1.1 / 8.8.8.8), or change your router's DNS.
+
+**Same Wi-Fi link**: the Invite box also offers a `http://192.168.x.x:4000` link for people on your home network. It's faster, but browsers only allow microphone and camera on `https` pages, so voice and video need the public link.
+
+### Voice & Video Across Different Networks (optional TURN server)
+Calls are peer-to-peer (WebRTC) and use free public STUN servers, which works for most home connections. Guests on mobile data or strict corporate/university networks may fail to connect their voice/video (the movie itself is unaffected). To fix that, add a TURN server: use any provider with a free tier, or run `coturn` yourself. Then set it before building:
+
+```bash
+VITE_WEBRTC_ICE_SERVERS='[{"urls":"stun:stun.l.google.com:19302"},{"urls":"turn:turn.example.com:3478","username":"user","credential":"pass"}]'
+```
 
 ### System Sleep & Keep-Awake
 If the host's laptop goes to sleep or loses Wi-Fi connection, the server will stop responding and remote guests will disconnect. On macOS, CINEVA automatically activates a `caffeinate -dims` process during active screening sessions to prevent system sleep.
@@ -289,6 +304,7 @@ If the host's laptop goes to sleep or loses Wi-Fi connection, the server will st
 | :--- | :--- | :---: | :--- |
 | `VITE_API_URL` | Base URL of the backend REST API | No | `http://localhost:4000` (omit to use current origin) |
 | `VITE_SOCKET_URL` | Base URL for Socket.IO connection | No | `http://localhost:4000` (omit to use current origin) |
+| `VITE_WEBRTC_ICE_SERVERS` | JSON array of STUN/TURN servers for voice & video calls | No | see "Voice & Video Across Different Networks" |
 
 > **Security Note**: All `VITE_*` variables are bundled into client-side JavaScript and visible to anyone inspecting network requests. Never place private keys, database passwords, or server credentials in `VITE_*` variables.
 

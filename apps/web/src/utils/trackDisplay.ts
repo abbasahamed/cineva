@@ -229,7 +229,7 @@ export function formatSubtitleTrackList(
     let label = `${baseName}${dupSuffix}`;
 
     if (!t.supported) {
-      label += ` (${t.codec.toUpperCase()}) - not supported`;
+      label += ' (image subtitles not supported)';
     }
 
     results.push({

@@ -5,6 +5,7 @@ import {
   copyToClipboard,
   isPrivateAddress,
   getRoomInviteUrl,
+  copyFromPromise,
   shareRoomInviteOnWhatsApp,
 } from '../utils/inviteUtils.js';
 import { getNetworkSystemInfo, PublicUrlInfo } from '../services/api.js';
@@ -71,9 +72,12 @@ export const ShareModal: React.FC<ShareModalProps> = ({
 
   const handleCopyLink = async () => {
     try {
-      const currentUrl = await getRoomInviteUrl(roomCode, { forceRefresh: true });
-      if (isPrivateAddress(currentUrl) || !currentUrl.startsWith('https://')) throw new Error('Public invite link is not ready yet');
-      const ok = await copyToClipboard(currentUrl);
+      const urlPromise = getRoomInviteUrl(roomCode, { forceRefresh: true }).then((url) => {
+        if (isPrivateAddress(url) || !url.startsWith('https://')) throw new Error('Public invite link is not ready yet');
+        return url;
+      });
+      const ok = await copyFromPromise(urlPromise);
+      const currentUrl = await urlPromise;
       if (ok) {
         setUniversalUrl(currentUrl);
         setCopiedLink(true);

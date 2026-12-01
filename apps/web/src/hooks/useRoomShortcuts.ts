@@ -145,6 +145,11 @@ export function useRoomShortcuts({
     [handleSeek, showIndicator, wakeControls, showToast, videoRef]
   );
 
+  useEffect(() => () => {
+    if (batchSocketTimerRef.current) clearTimeout(batchSocketTimerRef.current);
+    batchSocketTimerRef.current = null;
+  }, []);
+
   const flushPendingSeek = useCallback(() => {
     if (batchSocketTimerRef.current) {
       clearTimeout(batchSocketTimerRef.current);
@@ -387,9 +392,8 @@ export function useRoomShortcuts({
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('keyup', handleKeyUp, true);
-      if (batchSocketTimerRef.current) {
-        clearTimeout(batchSocketTimerRef.current);
-      }
+      // The batched-seek timer is deliberately left running: this effect re-subscribes on most
+      // renders, and clearing it here silently dropped Home/End seeks. It is cleared on unmount below.
       if (indicatorTimeoutRef.current) {
         clearTimeout(indicatorTimeoutRef.current);
       }

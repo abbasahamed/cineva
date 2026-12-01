@@ -106,14 +106,20 @@ export class LocalMediaStorage {
 
   async streamFile(storageKey: string, req: Request, res: Response): Promise<void> {
     try {
-      const filePath = this.getSafeFilePath(storageKey);
-
-      if (!fs.existsSync(filePath)) {
+      let filePath: string;
+      try {
+        filePath = this.getSafeFilePath(storageKey);
+      } catch {
         res.status(404).json({ error: "Media file not found" });
         return;
       }
 
-      const stat = await fs.promises.stat(filePath);
+      const stat = await fs.promises.stat(filePath).catch(() => null);
+      // Directories and missing files are both "not found"; streaming a directory throws EISDIR mid-response.
+      if (!stat || !stat.isFile()) {
+        res.status(404).json({ error: "Media file not found" });
+        return;
+      }
       const fileSize = stat.size;
       const mtime = stat.mtime;
       const etag = `W/"${fileSize.toString(16)}-${Math.round(stat.mtimeMs).toString(16)}"`;

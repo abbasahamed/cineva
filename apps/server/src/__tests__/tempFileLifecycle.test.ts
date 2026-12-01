@@ -157,7 +157,7 @@ describe('Temporary File Lifecycle & Disk Protection Test Suite', () => {
 
     expect(mediaRecord?.status).toBe('failed');
     expect(mediaRecord?.transcodeError).not.toContain('/Users/');
-    expect(mediaRecord?.transcodeError).toMatch(/Video processing failed|Not enough temporary storage/);
+    expect(mediaRecord?.transcodeError).toMatch(/Video processing failed|Not enough free disk space|couldn.t be read/);
 
     // Verify invalid upload path was unlinked
     expect(fs.existsSync(invalidUploadPath)).toBe(false);

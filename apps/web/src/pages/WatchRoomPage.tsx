@@ -16,6 +16,7 @@ import {
 } from "../features/video/index.js";
 import {
   getRoomInviteUrl,
+  copyFromPromise,
   shareRoomInviteOnWhatsApp,
   copyToClipboard,
   isPrivateAddress,
@@ -148,6 +149,26 @@ interface CallTilesProps {
   onInvite: () => void;
   isMobile?: boolean;
 }
+
+
+/** Shown to guests while the host is disconnected, counting down to when the room closes. */
+const HostAwayBanner: React.FC<{ until: number }> = ({ until }) => {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+  const secs = Math.max(0, Math.ceil((until - now) / 1000));
+  return (
+    <div
+      role="status"
+      className="gl"
+      style={{ position: "absolute", top: "56px", left: "50%", transform: "translateX(-50%)", zIndex: 30, padding: "8px 14px", borderRadius: "12px", fontSize: "13px", color: "#ffd60a", whiteSpace: "nowrap" }}
+    >
+      Host disconnected, waiting for them to come back. Room closes in {Math.floor(secs / 60)}:{String(secs % 60).padStart(2, "0")}
+    </div>
+  );
+};
 
 const CallTiles: React.FC<CallTilesProps> = ({
   participants,
@@ -546,7 +567,6 @@ interface WatchRoomInnerProps {
 
 const WatchRoomInner: React.FC<WatchRoomInnerProps> = ({ roomCode, displayName, sessionId }) => {
   const navigate = useNavigate();
-  const { showToast: showGlobalToast } = useToast();
 
   const {
     videoRef,
@@ -555,12 +575,12 @@ const WatchRoomInner: React.FC<WatchRoomInnerProps> = ({ roomCode, displayName, 
     applyPlaybackToVideo,
     participants,
     chatMessages,
-    subtitleState,
     isHost,
     canControl,
     connectionStatus,
     errorMessage,
     needsUserGesture,
+    hostAwayUntil,
     rtt,
     handlePlay,
     handlePause,
@@ -573,7 +593,6 @@ const WatchRoomInner: React.FC<WatchRoomInnerProps> = ({ roomCode, displayName, 
     handleLeaveRoom,
     handleMediaRetry,
     handleUserGestureStart,
-    handleUploadSubtitle,
     myParticipantId,
   } = useSyncWatch({ roomCode, displayName, sessionId });
 
@@ -594,14 +613,6 @@ const WatchRoomInner: React.FC<WatchRoomInnerProps> = ({ roomCode, displayName, 
     }
   }, [connectionStatus, isHost, room?.id, roomCode, sessionId]);
 
-  useEffect(() => {
-    if (connectionStatus === "ended") {
-      showGlobalToast(
-        errorMessage || "This watch room has ended.",
-        "error"
-      );
-    }
-  }, [connectionStatus, errorMessage, showGlobalToast]);
 
   if (connectionStatus === "ended") {
     return (
@@ -626,7 +637,11 @@ const WatchRoomInner: React.FC<WatchRoomInnerProps> = ({ roomCode, displayName, 
 
           {/* Typography adhering to Apple web scale */}
           <h2 className="text-2xl font-bold text-white tracking-[-0.024em] mb-2">
-            Room Cancelled
+            {/removed from this room/i.test(errorMessage || "")
+              ? "Removed from room"
+              : /not found/i.test(errorMessage || "")
+              ? "Room not found"
+              : "Screening ended"}
           </h2>
           <p className="text-white/65 text-sm leading-relaxed mb-7 max-w-[280px]">
             {errorMessage || "This watch room has ended."}
@@ -662,11 +677,11 @@ const WatchRoomInner: React.FC<WatchRoomInnerProps> = ({ roomCode, displayName, 
         applyPlaybackToVideo={applyPlaybackToVideo}
         participants={participants}
         chatMessages={chatMessages}
-        subtitleState={subtitleState}
         isHost={isHost}
         canControl={canControl}
         connectionStatus={connectionStatus}
         needsUserGesture={needsUserGesture}
+        hostAwayUntil={hostAwayUntil}
         rtt={rtt}
         handlePlay={handlePlay}
         handlePause={handlePause}
@@ -679,7 +694,6 @@ const WatchRoomInner: React.FC<WatchRoomInnerProps> = ({ roomCode, displayName, 
         handleLeaveRoom={handleLeaveRoom}
         handleMediaRetry={handleMediaRetry}
         handleUserGestureStart={handleUserGestureStart}
-        handleUploadSubtitle={handleUploadSubtitle}
       />
     </VideoProvider>
   );
@@ -695,11 +709,11 @@ interface WatchRoomContentProps {
   applyPlaybackToVideo: (state: any) => void;
   participants: any[];
   chatMessages: any[];
-  subtitleState: any;
   isHost: boolean;
   canControl: boolean;
   connectionStatus: ConnectionStatus;
   needsUserGesture: boolean;
+  hostAwayUntil: number | null;
   rtt: number;
   handlePlay: () => void;
   handlePause: () => void;
@@ -712,7 +726,6 @@ interface WatchRoomContentProps {
   handleLeaveRoom: () => void;
   handleMediaRetry: () => void;
   handleUserGestureStart: () => void;
-  handleUploadSubtitle: (track: any) => void;
 }
 
 const ZOOMS = ["Fit", "Fill 21:9", "Stretch"];
@@ -732,6 +745,7 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
   canControl,
   connectionStatus,
   needsUserGesture,
+  hostAwayUntil,
   rtt,
   handlePlay,
   handlePause,
@@ -744,7 +758,6 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
   handleLeaveRoom,
   handleMediaRetry,
   handleUserGestureStart,
-  handleUploadSubtitle,
 }) => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -1184,6 +1197,8 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
         if (active && url && !isPrivateAddress(url)) {
           if (lastInviteUrlRef.current && lastInviteUrlRef.current !== url) {
             setTunnelRotated(true);
+            // Guests on the old link are cut off; tell the host right away so they can re-share.
+            showGlobalToast("Your public link changed. Open Invite to share the new link.", "info");
           }
           lastInviteUrlRef.current = url;
         }
@@ -1612,8 +1627,9 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
 
   const handleCopyInvite = async () => {
     try {
-      const url = await getRoomInviteUrl(roomCode, { forceRefresh: true });
-      const ok = await copyToClipboard(url);
+      const urlPromise = getRoomInviteUrl(roomCode, { forceRefresh: true });
+      const ok = await copyFromPromise(urlPromise);
+      const url = await urlPromise;
       if (ok) {
         lastInviteUrlRef.current = url;
         setIsInviteOpen(false);
@@ -1860,12 +1876,6 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
       setUserCustomSubs((prev) => [...prev, { label, src: trackUrl }]);
       setSelectedSubIdx(newIdx);
       localStorage.setItem(`cineva_sub_${roomCode}`, String(newIdx));
-
-      handleUploadSubtitle({
-        label,
-        srclang: "en",
-        content: txt,
-      });
 
       setActiveMenu(null);
       showToast("Subtitles added");
@@ -2115,7 +2125,7 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
             {lanInviteUrl && (
               <div style={{ marginTop: "10px", borderTop: "1px solid rgba(255, 255, 255, 0.08)", paddingTop: "8px" }}>
                 <div style={{ fontSize: "11px", color: "rgba(255, 255, 255, 0.6)", marginBottom: "4px" }}>
-                  Same Wi-Fi network:
+                  Same Wi-Fi network (faster, but voice &amp; video need the link above):
                 </div>
                 <button
                   type="button"
@@ -2464,6 +2474,8 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
                   />
                 </div>
               )}
+
+              {hostAwayUntil !== null && !isHost && <HostAwayBanner until={hostAwayUntil} />}
 
               {needsUserGesture && (
                 <button

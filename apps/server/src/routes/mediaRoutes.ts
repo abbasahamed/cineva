@@ -3,6 +3,7 @@ import express, { Request, Response } from "express";
 import multer from "multer";
 import path from "path";
 import rateLimit from "express-rate-limit";
+import { prisma } from "../db.js";
 import { roomManager } from "../services/roomManager.js";
 import { mediaJobQueue } from "../services/media/mediaJobQueue.js";
 import { mediaStorage } from "../services/mediaStorage.js";
@@ -192,13 +193,13 @@ router.post(
             (error as any).statusCode = 409;
             throw error;
           }
-          const currentRoom = await roomManager.getRoomInfo(roomId);
-          if (currentRoom?.media) {
-            const oldMedia = currentRoom.media as any;
-            const oldKeys = [oldMedia.storageKey, oldMedia.originalStorageKey, oldMedia.playbackStorageKey];
-            for (const key of oldKeys) {
-              if (key && typeof key === 'string' && !key.startsWith('demo') && !key.startsWith('pending_')) {
-                mediaStorage.deleteFile(key).catch(() => {});
+          // Replacing the movie: delete the previous source file(s). Storage keys live on the DB row,
+          // not on the public room DTO. The HLS folder is rebuilt by the new job.
+          const oldMedia = await prisma.media.findUnique({ where: { roomId } });
+          if (oldMedia) {
+            for (const key of new Set([oldMedia.storageKey, oldMedia.originalStorageKey])) {
+              if (key && !key.startsWith('demo') && !key.startsWith('pending_')) {
+                await mediaStorage.deleteFile(key).catch(() => {});
               }
             }
           }

@@ -153,9 +153,18 @@ async function main() {
     : '  CINEVA \u2014 local server is running');
   console.log(bar);
   if (publicUrl) {
-    console.log(`  Public link:   ${publicUrl}`);
-    console.log(`  Create a room: ${publicUrl}/create`);
-    console.log(`  Status:        READY \u2014 friends can join from any network`);
+    console.log(`  You (host):    ${base}/create`);
+    console.log('                 Open this on this computer. Your movie loads straight from disk.');
+    console.log(`  Guests:        ${publicUrl}`);
+    console.log('                 Use the Invite button in the room; it shares this public link.');
+    console.log('  Status:        READY \u2014 friends can join from any network');
+    if (/pinggy/i.test(publicUrl)) {
+      console.log('');
+      console.log('  \u26a0\ufe0f  Using the free Pinggy fallback (Cloudflare was not reachable):');
+      console.log('     \u2022 Guests see a Pinggy "Enter site" page first, and your public IP is visible in the link.');
+      console.log('     \u2022 Free Pinggy links expire after about 60 minutes; long movies may need a fresh link.');
+      console.log('     For a stable Cloudflare link, re-run with:  CINEVA_FIX_DNS=1 npm run start:share');
+    }
   } else {
     console.log(`  Local:         ${base}`);
     console.log('  Status:        NOT PUBLIC — no verified tunnel is available');
@@ -173,8 +182,8 @@ async function main() {
       console.log('  \u26a0\ufe0f  DNS lookup failed for api.trycloudflare.com.');
       console.log('     Your local Wi-Fi or router DNS cannot resolve Cloudflare quick tunnels.');
       if (process.platform === 'darwin') {
-        console.log('     To fix on macOS, switch DNS to 1.1.1.1 / 8.8.8.8:');
-        console.log('     networksetup -setdnsservers Wi-Fi 1.1.1.1 8.8.8.8');
+        console.log('     To fix on macOS, re-run with:  CINEVA_FIX_DNS=1 npm run start:share');
+        console.log('     (it switches Wi-Fi DNS to 1.1.1.1 / 8.8.8.8)');
       } else if (process.platform === 'win32') {
         console.log('     To fix on Windows, switch your network adapter DNS to 1.1.1.1 / 8.8.8.8 in Windows Settings.');
       } else {

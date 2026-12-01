@@ -125,8 +125,6 @@ export function convertSrtToVtt(srtText: string): string {
   return `WEBVTT\n\n${clean}`;
 }
 
-// Backward-compatible alias for existing imports
-export const srtToVtt = convertSrtToVtt;
 
 /**
  * Decodes standard HTML entities in cue text.

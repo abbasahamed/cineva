@@ -7,11 +7,14 @@ import { CreateRoomPage } from './pages/CreateRoomPage.js';
 import { JoinRoomPage } from './pages/JoinRoomPage.js';
 import { WatchRoomPage } from './pages/WatchRoomPage.js';
 import { NotFoundPage } from './pages/NotFoundPage.js';
-import { DiagnosticsPage } from './pages/DiagnosticsPage.js';
-import { CameraStressPage } from './pages/CameraStressPage.js';
-import { WebRTCCameraPage } from './pages/WebRTCCameraPage.js';
-import { MovieCameraPage } from './pages/MovieCameraPage.js';
-import { DesignSystemPage } from './pages/DesignSystemPage.js';
+import { lazy, Suspense } from 'react';
+
+// Developer-only pages: loaded on demand so they never ship in the main production bundle.
+const DiagnosticsPage = lazy(() => import('./pages/DiagnosticsPage.js').then((m) => ({ default: m.DiagnosticsPage })));
+const CameraStressPage = lazy(() => import('./pages/CameraStressPage.js').then((m) => ({ default: m.CameraStressPage })));
+const WebRTCCameraPage = lazy(() => import('./pages/WebRTCCameraPage.js').then((m) => ({ default: m.WebRTCCameraPage })));
+const MovieCameraPage = lazy(() => import('./pages/MovieCameraPage.js').then((m) => ({ default: m.MovieCameraPage })));
+const DesignSystemPage = lazy(() => import('./pages/DesignSystemPage.js').then((m) => ({ default: m.DesignSystemPage })));
 
 export function App() {
   return (
@@ -21,6 +24,7 @@ export function App() {
           <div className="relative min-h-screen bg-[#09090b] text-[#f5f5f7] selection:bg-white/20 selection:text-white overflow-x-hidden">
             <div className="relative z-10">
               <BrowserRouter>
+                <Suspense fallback={null}>
                 <Routes>
                   <Route path="/" element={<LandingPage />} />
                   <Route path="/create" element={<CreateRoomPage />} />
@@ -40,6 +44,7 @@ export function App() {
                   {/* Dedicated 404 Route */}
                   <Route path="*" element={<NotFoundPage />} />
                 </Routes>
+                </Suspense>
               </BrowserRouter>
             </div>
           </div>

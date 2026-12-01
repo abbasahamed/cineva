@@ -74,7 +74,7 @@ describe('trackDisplay utilities', () => {
     expect(subOptions[1].label).toBe('Spanish');
     expect(subOptions[1].supported).toBe(true);
 
-    expect(subOptions[2].label).toBe('French (HDMV_PGS_SUBTITLE) - not supported');
+    expect(subOptions[2].label).toBe('French (image subtitles not supported)');
     expect(subOptions[2].supported).toBe(false);
   });
 });

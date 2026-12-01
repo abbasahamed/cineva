@@ -25,7 +25,8 @@ export class SocketService {
       transports: ['websocket', 'polling'],
       autoConnect: true,
       reconnection: true,
-      reconnectionAttempts: 15,
+      // Keep retrying for flaky Wi-Fi or mobile networks; the room shows "Reconnecting…" meanwhile.
+      reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
       reconnectionDelayMax: 5000,
     });

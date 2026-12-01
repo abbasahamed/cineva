@@ -9,8 +9,8 @@ import {
 } from '../services/api.js';
 import {
   getRoomInviteUrl,
+  copyFromPromise,
   shareRoomInviteOnWhatsApp,
-  copyToClipboard,
 } from '../utils/inviteUtils.js';
 import { LiquidGlassCursor } from '../components/LiquidGlassCursor';
 
@@ -114,8 +114,7 @@ export const CreateRoomPage: React.FC = () => {
   const handleCopy = async () => {
     if (!createdRoomCode) return;
     try {
-      const link = await getRoomInviteUrl(createdRoomCode, { forceRefresh: true });
-      const ok = await copyToClipboard(link);
+      const ok = await copyFromPromise(getRoomInviteUrl(createdRoomCode, { forceRefresh: true }));
       if (ok) {
         setCopied(true);
         setCopyError('');

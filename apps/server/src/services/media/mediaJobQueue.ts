@@ -429,6 +429,14 @@ export class MediaJobQueue {
       // 3. Package to HLS with multi-audio, subtitle extraction, and early playback
       let finalManifest = initialManifest;
       let earlyPlaybackTriggered = false;
+      let playbackResetSent = false;
+      const announceNewMediaPlayback = () => {
+        if (playbackResetSent) return;
+        playbackResetSent = true;
+        const now = Date.now();
+        const playback = syncEngine.resetForNewMedia(roomId, now);
+        broadcastToRoom(roomId, SOCKET_EVENTS.PLAYBACK_STATE, { playback, serverTimestamp: now });
+      };
 
       try {
         const hlsResult = await hlsPackager.packageToHls(job.id, {
@@ -458,7 +466,7 @@ export class MediaJobQueue {
               logger.info("[MediaJobQueue] Initial HLS segments ready, broadcasting early playback", { roomId });
               const earlyRoom = await roomManager.getRoomInfo(roomId);
               if (earlyRoom && earlyRoom.media) {
-                syncEngine.getOrCreateState(roomId);
+                announceNewMediaPlayback();
                 broadcastToRoom(roomId, SOCKET_EVENTS.MEDIA_READY, {
                   roomId,
                   status: "ready",
@@ -580,8 +588,8 @@ export class MediaJobQueue {
         return;
       }
 
-      // Initialize sync engine state
-      syncEngine.getOrCreateState(roomId);
+      // New media starts from the beginning (once per job, even if early playback already announced it)
+      announceNewMediaPlayback();
 
       const roomInfo = await roomManager.getRoomInfo(roomId);
       if (roomInfo) {
@@ -602,15 +610,15 @@ export class MediaJobQueue {
       transcodingService.cancelJob(job.id);
       hlsPackager.cancelJob(job.id);
 
-      const cleanMsg = (err.message || "")
-        .replace(/\/Users\/[^\s]+/g, "[path]")
-        .replace(/\/app\/[^\s]+/g, "[path]")
-        .replace(/[A-Za-z0-9_-]{24,}/g, "[REDACTED]");
+      // Hosts see a plain explanation; ffmpeg/ffprobe details stay in the server log above.
+      const rawMsg = String(err.message || "");
       let userFacingError: string;
-      if (err.message && err.message.includes("Not enough temporary storage")) {
-        userFacingError = "Not enough temporary storage to prepare this video.";
+      if (rawMsg.includes("Not enough temporary storage")) {
+        userFacingError = "Not enough free disk space to prepare this video.";
+      } else if (/ffprobe|Invalid data|moov atom|could not find codec|No such file/i.test(rawMsg)) {
+        userFacingError = "This file couldn't be read. It may be damaged or not a supported video.";
       } else {
-        userFacingError = `Video processing failed (${cleanMsg.substring(0, 120)})`;
+        userFacingError = "Video processing failed. Try again, or convert the file to MP4 (H.264/AAC).";
       }
 
       if (await this.isRoomActive(roomId)) {
