@@ -3,6 +3,7 @@ import {
   calculateExpectedPosition,
   calculateServerOffset,
   DEFAULT_DRIFT_CONFIG,
+  formatTime,
   PlaybackState,
 } from '@cineva/shared';
 
@@ -118,8 +119,6 @@ describe('Frontend Synchronization & Drift Logic Tests', () => {
     expect(posAtFuture).toBeCloseTo(108.0, 3);
   });
 });
-
-import { formatTime } from '../components/VideoPlayer.js';
 
 describe('Video Player Timeline & Seeking Unit Tests', () => {
   it('A. Duration: should format 9369.248 seconds as 02:36:09', () => {

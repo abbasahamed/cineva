@@ -40,6 +40,7 @@ The script starts the server and attempts a Cloudflare Quick Tunnel, with Pinggy
 - Keep the database and `MEDIA_STORAGE_PATH` on persistent storage. Back up both before upgrades.
 - Ensure the host has enough free disk space for the original file and processed media.
 - `CLIENT_URL` and `ALLOWED_ORIGINS` must match the public client origin when using a custom domain.
+- Set `TRUSTED_PROXY_IPS` to the direct socket IPs of a proxy only when direct clients cannot use that listener. This enables `CF-Connecting-IP` for per-client rate limits; otherwise CINEVA limits by the socket peer and ignores forwarded headers. Local `cloudflared` commonly connects from `127.0.0.1` or `::1`.
 - Set public client URLs with `VITE_API_URL`, `VITE_SOCKET_URL`, and `VITE_APP_URL` only when they differ from the default same-origin setup.
 - Do not expose the server directly without HTTPS and an origin policy appropriate to your deployment.
 

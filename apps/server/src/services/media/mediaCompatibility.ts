@@ -14,7 +14,6 @@ export interface CompatibilityDecision {
 }
 
 const BROWSER_DIRECT_VIDEO_CODECS = new Set(['h264', 'avc1', 'vp8', 'vp9', 'av1']);
-const BROWSER_DIRECT_AUDIO_CODECS = new Set(['aac', 'mp3', 'opus', 'vorbis']);
 
 /**
  * Checks whether an audio stream is standard LC-AAC or MP3 compatible with native browser MP4 playback.

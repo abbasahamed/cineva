@@ -18,14 +18,25 @@ let memoryCachedBaseUrl: string | null = null;
 let memoryCachedBaseUrlTime = 0;
 const CACHE_TTL_MS = 10000; // 10s TTL so changed/rotated tunnels are quickly picked up
 
+function isQuickTunnelUrl(url: string): boolean {
+  try {
+    return new URL(url).hostname.toLowerCase().endsWith('.trycloudflare.com');
+  } catch {
+    return false;
+  }
+}
+
+function isHttpsUrl(url: string): boolean {
+  try {
+    return new URL(url).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export function _clearInviteCacheForTesting(): void {
   memoryCachedBaseUrl = null;
   memoryCachedBaseUrlTime = 0;
-}
-
-export function _setCachedBaseUrlForTesting(url: string | null): void {
-  memoryCachedBaseUrl = url;
-  memoryCachedBaseUrlTime = Date.now();
 }
 
 export function getEnvConfiguredPublicUrl(): string {
@@ -38,17 +49,6 @@ export function getEnvConfiguredPublicUrl(): string {
     if (process.env.VITE_PUBLIC_URL) return String(process.env.VITE_PUBLIC_URL).trim();
   }
   return '';
-}
-
-export function isProductionEnvironment(): boolean {
-  if (typeof import.meta !== 'undefined' && import.meta.env) {
-    if (typeof import.meta.env.PROD === 'boolean') return import.meta.env.PROD;
-    if (import.meta.env.MODE === 'production') return true;
-  }
-  if (typeof process !== 'undefined' && process.env) {
-    if (process.env.NODE_ENV === 'production') return true;
-  }
-  return false;
 }
 
 /**
@@ -102,7 +102,7 @@ export async function getPublicBaseUrl(options?: PublicBaseUrlOptions): Promise<
 
   // 1. Priority 1: Configured environment variable (VITE_APP_URL or VITE_PUBLIC_URL)
   const envUrl = getEnvConfiguredPublicUrl();
-  if (envUrl && !isPrivateAddress(envUrl)) {
+  if (envUrl && !isPrivateAddress(envUrl) && isHttpsUrl(normalizeBaseUrl(envUrl)) && !isQuickTunnelUrl(normalizeBaseUrl(envUrl))) {
     return normalizeBaseUrl(envUrl);
   }
 
@@ -120,10 +120,14 @@ export async function getPublicBaseUrl(options?: PublicBaseUrlOptions): Promise<
     while (Date.now() - startTime <= maxWait) {
       try {
         const serverPubUrl = await getPublicUrl();
-        if (serverPubUrl && !isPrivateAddress(serverPubUrl)) {
+        if (serverPubUrl && !isPrivateAddress(serverPubUrl) && isHttpsUrl(serverPubUrl)) {
           memoryCachedBaseUrl = normalizeBaseUrl(serverPubUrl);
           memoryCachedBaseUrlTime = Date.now();
           return memoryCachedBaseUrl;
+        } else if (serverPubUrl === null) {
+          // Backend explicitly reported no active public tunnel
+          memoryCachedBaseUrl = null;
+          memoryCachedBaseUrlTime = 0;
         }
       } catch {
         // Backend temporarily unavailable
@@ -136,9 +140,10 @@ export async function getPublicBaseUrl(options?: PublicBaseUrlOptions): Promise<
     }
   }
 
-  // 4. Priority 3: Browser window location origin ONLY when it is a valid public domain
+  // 4. Priority 3: Browser window location origin ONLY when it is a persistent public domain
+  // (Never trust ephemeral *.trycloudflare.com origin from a stale browser tab)
   if (typeof window !== 'undefined' && window.location && window.location.origin) {
-    if (!isPrivateAddress(window.location.origin)) {
+    if (!isPrivateAddress(window.location.origin) && isHttpsUrl(window.location.origin) && !isQuickTunnelUrl(window.location.origin)) {
       memoryCachedBaseUrl = normalizeBaseUrl(window.location.origin);
       return memoryCachedBaseUrl;
     }
@@ -164,18 +169,18 @@ export async function getPublicBaseUrl(options?: PublicBaseUrlOptions): Promise<
 export function getPublicBaseUrlSync(options?: { allowLocalFallback?: boolean }): string {
   // 1. Configured environment variable
   const envUrl = getEnvConfiguredPublicUrl();
-  if (envUrl && !isPrivateAddress(envUrl)) {
+  if (envUrl && !isPrivateAddress(envUrl) && isHttpsUrl(normalizeBaseUrl(envUrl)) && !isQuickTunnelUrl(normalizeBaseUrl(envUrl))) {
     return normalizeBaseUrl(envUrl);
   }
 
-  // 2. Verified cached non-private URL
-  if (memoryCachedBaseUrl && !isPrivateAddress(memoryCachedBaseUrl)) {
+  // 2. Verified cached non-private URL within TTL
+  if (memoryCachedBaseUrl && !isPrivateAddress(memoryCachedBaseUrl) && Date.now() - memoryCachedBaseUrlTime < CACHE_TTL_MS) {
     return memoryCachedBaseUrl;
   }
 
-  // 3. Public browser origin
+  // 3. Persistent public browser origin (exclude ephemeral trycloudflare.com)
   if (typeof window !== 'undefined' && window.location && window.location.origin) {
-    if (!isPrivateAddress(window.location.origin)) {
+    if (!isPrivateAddress(window.location.origin) && isHttpsUrl(window.location.origin) && !isQuickTunnelUrl(window.location.origin)) {
       return normalizeBaseUrl(window.location.origin);
     }
   }
@@ -188,13 +193,6 @@ export function getPublicBaseUrlSync(options?: { allowLocalFallback?: boolean })
   throw new Error(
     "No public invitation URL available. CINEVA requires a deployed domain (VITE_APP_URL) or an active public tunnel ('npm run start:share') to generate shareable invitations."
   );
-}
-
-/**
- * Pre-warms the cached public base URL in the background.
- */
-export function prefetchPublicBaseUrl(): void {
-  getPublicBaseUrl().catch(() => {});
 }
 
 /**
@@ -212,9 +210,8 @@ export async function getLanBaseUrl(): Promise<string | null> {
 }
 
 /**
- * Generates the centralized, authoritative public room invitation URL.
- * Preserves room code / room ID and route structure.
- * Default route is 'room' (e.g. https://domain.com/room/CODE) or 'join' (https://domain.com/join/CODE).
+ * Generates the centralized, authoritative room invitation URL.
+ * Supports LAN or Public Demo Tunnel links.
  */
 export async function getRoomInviteUrl(
   roomCode: string,
@@ -225,12 +222,14 @@ export async function getRoomInviteUrl(
     throw new Error('Room code is required to generate an invitation URL.');
   }
 
+  const route = options?.route || 'room';
+
   if (options?.useLan) {
     const lanBase = await getLanBaseUrl();
     if (lanBase) {
-      const route = options?.route || 'room';
       return `${lanBase}/${route}/${trimmedCode}`;
     }
+    throw new Error('Local Wi-Fi network address could not be detected.');
   }
 
   const baseUrl = options?.baseUrl
@@ -242,7 +241,6 @@ export async function getRoomInviteUrl(
         allowLocalFallback: options?.allowLocalFallback,
       });
 
-  const route = options?.route || 'room';
   return `${baseUrl}/${route}/${trimmedCode}`;
 }
 
@@ -295,6 +293,24 @@ export function shareOnWhatsApp(
     return window.open(waUrl, '_blank', 'noopener,noreferrer');
   }
   return null;
+}
+
+export async function shareRoomInviteOnWhatsApp(roomCode: string): Promise<string | null> {
+  if (typeof window === 'undefined') return null;
+  const popup = window.open('about:blank', '_blank');
+  if (!popup) return null;
+  popup.opener = null;
+  try {
+    const inviteUrl = await getRoomInviteUrl(roomCode, { forceRefresh: true });
+    if (isPrivateAddress(inviteUrl) || !isHttpsUrl(inviteUrl)) {
+      throw new Error('Public invite link is not ready yet');
+    }
+    popup.location.href = getWhatsAppShareUrl(inviteUrl);
+    return inviteUrl;
+  } catch (error) {
+    popup.close();
+    throw error;
+  }
 }
 
 /**

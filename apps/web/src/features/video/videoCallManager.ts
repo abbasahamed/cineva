@@ -32,6 +32,10 @@ export class VideoCallManager {
   private inFlightCameraPromise: Promise<MediaStream> | null = null;
   private inFlightMicPromise: Promise<void> | null = null;
 
+  private logAudioDiagnostics(label: string, details: Record<string, unknown>): void {
+    if (import.meta.env.DEV) console.debug(`[WebRTC AUDIO DIAG] ${label}`, details);
+  }
+
   constructor(callbacks: VideoCallManagerCallbacks, localParticipantId: string = '') {
     this.callbacks = callbacks;
     this.localParticipantId = localParticipantId;
@@ -70,7 +74,7 @@ export class VideoCallManager {
    */
   public async enableCamera(): Promise<MediaStream> {
     if (this.inFlightCameraPromise) {
-      console.log('[VideoCallManager] Camera acquisition already in flight; sharing promise.');
+      if (import.meta.env.DEV) console.debug('[VideoCallManager] Camera acquisition already in flight; sharing promise.');
       return this.inFlightCameraPromise;
     }
 
@@ -182,7 +186,7 @@ export class VideoCallManager {
         try {
           stream = await navigator.mediaDevices.getUserMedia(attemptConstraints);
           if (stream && stream.getVideoTracks().length > 0) {
-            console.log(`[VideoCallManager] Camera acquisition tier ${i + 1} succeeded.`);
+            if (import.meta.env.DEV) console.debug(`[VideoCallManager] Camera acquisition tier ${i + 1} succeeded.`);
             break;
           }
         } catch (err: any) {
@@ -212,7 +216,7 @@ export class VideoCallManager {
             try {
               stream = await navigator.mediaDevices.getUserMedia({ video: constr });
               if (stream && stream.getVideoTracks().length > 0) {
-                console.log('[VideoCallManager] Camera acquired via deviceId fallback:', dev.label || dev.deviceId);
+                if (import.meta.env.DEV) console.debug('[VideoCallManager] Camera acquired via deviceId fallback:', dev.label || dev.deviceId);
                 break;
               }
             } catch (devErr: any) {
@@ -379,7 +383,12 @@ export class VideoCallManager {
 
     this.inFlightMicPromise = (async () => {
       this.isMuted = false;
-      if (!this.localStream || !this.localStream.getAudioTracks().length) {
+      const existingAudioTrack = this.localStream?.getAudioTracks().find((track) => track.readyState !== 'ended');
+      if (!existingAudioTrack) {
+        this.localStream?.getAudioTracks().forEach((track) => {
+          try { track.stop(); } catch {}
+          this.localStream?.removeTrack(track);
+        });
         const audioStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
@@ -388,35 +397,59 @@ export class VideoCallManager {
           },
         });
         const audioTrack = audioStream.getAudioTracks()[0];
+        this.logAudioDiagnostics('MIC_CAPTURED', {
+          trackId: audioTrack?.id,
+          kind: audioTrack?.kind,
+          enabled: audioTrack?.enabled,
+          muted: audioTrack?.muted,
+          readyState: audioTrack?.readyState,
+          settings: audioTrack?.getSettings?.(),
+          constraints: audioTrack?.getConstraints?.(),
+          peerCount: this.peerConnections.size,
+        });
         if (audioTrack) {
           const local: MediaStream = this.localStream || (typeof MediaStream !== 'undefined' ? new MediaStream() : (audioStream as any));
           this.localStream = local;
           local.addTrack(audioTrack);
-          for (const pc of this.peerConnections.values()) {
-            const audioTransceiver = typeof pc.getTransceivers === 'function'
-              ? pc.getTransceivers().find(
-                  (t) => t.sender.track?.kind === 'audio' || t.receiver.track?.kind === 'audio'
-                )
-              : null;
-            if (audioTransceiver && audioTransceiver.sender) {
-              audioTransceiver.sender.replaceTrack(audioTrack).catch(() => {});
-            } else if (typeof pc.addTrack === 'function') {
-              try {
-                pc.addTrack(audioTrack, local);
-              } catch {}
-            }
-          }
+          await this.attachAudioTrackToPeers(audioTrack, local);
         }
       } else {
-        this.localStream.getAudioTracks().forEach((track) => {
-          track.enabled = true;
-        });
+        existingAudioTrack.enabled = true;
+        await this.attachAudioTrackToPeers(existingAudioTrack, this.localStream!);
       }
     })().finally(() => {
       this.inFlightMicPromise = null;
     });
 
     return this.inFlightMicPromise;
+  }
+
+  private async attachAudioTrackToPeers(audioTrack: MediaStreamTrack, local: MediaStream): Promise<void> {
+    for (const [peerId, pc] of this.peerConnections.entries()) {
+      const audioTransceiver = typeof pc.getTransceivers === 'function'
+        ? pc.getTransceivers().find((t) => t.sender.track?.kind === 'audio' || t.receiver.track?.kind === 'audio')
+        : null;
+      if (audioTransceiver?.sender) {
+        await audioTransceiver.sender.replaceTrack(audioTrack);
+      } else if (typeof pc.addTrack === 'function') {
+        pc.addTrack(audioTrack, local);
+      }
+      this.logAudioDiagnostics('OUTGOING_PEER_STATE', {
+        peerId,
+        trackId: audioTrack.id,
+        trackEnabled: audioTrack.enabled,
+        trackMuted: audioTrack.muted,
+        trackReadyState: audioTrack.readyState,
+        senders: pc.getSenders().map((s) => ({ kind: s.track?.kind, trackId: s.track?.id, enabled: s.track?.enabled, readyState: s.track?.readyState })),
+        transceivers: pc.getTransceivers().map((t) => ({ direction: t.direction, currentDirection: t.currentDirection, senderKind: t.sender.track?.kind, senderTrackId: t.sender.track?.id, receiverKind: t.receiver.track?.kind })),
+        signalingState: pc.signalingState,
+        iceConnectionState: pc.iceConnectionState,
+        connectionState: pc.connectionState,
+      });
+      if (pc.signalingState === 'stable') {
+        await this.initiateConnectionToPeer(peerId);
+      }
+    }
   }
 
   public disableMic(): void {
@@ -494,7 +527,7 @@ export class VideoCallManager {
     const pc = this.getOrCreatePeerConnection(targetParticipantId);
 
     if (state.makingOffer || pc.signalingState !== 'stable') {
-      console.log('[WebRTC DIAG] OFFER_SKIPPED_BUSY', {
+      if (import.meta.env.DEV) console.debug('[WebRTC DIAG] OFFER_SKIPPED_BUSY', {
         peerDebugId,
         makingOffer: state.makingOffer,
         signalingState: pc.signalingState,
@@ -509,7 +542,7 @@ export class VideoCallManager {
         offerToReceiveVideo: true,
       });
 
-      console.log('[WebRTC DIAG] OFFER_CREATED', {
+      if (import.meta.env.DEV) console.debug('[WebRTC DIAG] OFFER_CREATED', {
         peerDebugId,
         localParticipantId: this.localParticipantId,
         remoteParticipantId: targetParticipantId,
@@ -525,9 +558,10 @@ export class VideoCallManager {
       }
 
       await pc.setLocalDescription(offer);
+      this.logAudioDiagnostics('LOCAL_SDP_SET', { peerId: targetParticipantId, type: pc.localDescription?.type, audioSections: (pc.localDescription?.sdp.match(/^m=audio.*$/gm) || []).map((line) => line.slice(0, 120)), directions: (pc.localDescription?.sdp.match(/^(a=(sendrecv|sendonly|recvonly|inactive))$/gm) || []) });
 
       if (pc.localDescription) {
-        console.log('[WebRTC DIAG] OFFER_SENT', {
+        if (import.meta.env.DEV) console.debug('[WebRTC DIAG] OFFER_SENT', {
           peerDebugId,
           localParticipantId: this.localParticipantId,
           remoteParticipantId: targetParticipantId,
@@ -558,10 +592,10 @@ export class VideoCallManager {
   ): Promise<void> {
     const peerDebugId = this.getPeerDebugId(fromParticipantId);
     const state = this.getPeerNegotiationState(fromParticipantId);
-    const pc = this.getOrCreatePeerConnection(fromParticipantId, false);
+    const pc = this.getOrCreatePeerConnection(fromParticipantId);
     const isPolite = this.isPolite(fromParticipantId);
 
-    console.log('[WebRTC DIAG] OFFER_RECEIVED', {
+    if (import.meta.env.DEV) console.debug('[WebRTC DIAG] OFFER_RECEIVED', {
       peerDebugId,
       localParticipantId: this.localParticipantId,
       remoteParticipantId: fromParticipantId,
@@ -574,7 +608,7 @@ export class VideoCallManager {
 
     const offerCollision = state.makingOffer || pc.signalingState !== 'stable';
     if (offerCollision) {
-      console.log('[WebRTC DIAG] OFFER_COLLISION', {
+      if (import.meta.env.DEV) console.debug('[WebRTC DIAG] OFFER_COLLISION', {
         peerDebugId,
         isPolite,
         makingOffer: state.makingOffer,
@@ -584,32 +618,33 @@ export class VideoCallManager {
 
     state.ignoreOffer = !isPolite && offerCollision;
     if (state.ignoreOffer) {
-      console.log('[WebRTC DIAG] IGNORE_OFFER', { peerDebugId });
+      if (import.meta.env.DEV) console.debug('[WebRTC DIAG] IGNORE_OFFER', { peerDebugId });
       return;
     }
 
     try {
       if (offerCollision && isPolite) {
-        console.log('[WebRTC DIAG] ROLLBACK', { peerDebugId });
+        if (import.meta.env.DEV) console.debug('[WebRTC DIAG] ROLLBACK', { peerDebugId });
         try {
           await pc.setLocalDescription({ type: 'rollback' });
         } catch {}
       }
 
       await pc.setRemoteDescription(new RTCSessionDescription(sdp as RTCSessionDescriptionInit));
-      console.log('[WebRTC DIAG] REMOTE_OFFER_SET', {
+      this.logAudioDiagnostics('REMOTE_SDP_SET', { peerId: fromParticipantId, type: sdp.type, audioSections: (sdp.sdp?.match(/^m=audio.*$/gm) || []).map((line) => line.slice(0, 120)), directions: (sdp.sdp?.match(/^(a=(sendrecv|sendonly|recvonly|inactive))$/gm) || []) });
+      if (import.meta.env.DEV) console.debug('[WebRTC DIAG] REMOTE_OFFER_SET', {
         peerDebugId,
         localParticipantId: this.localParticipantId,
         remoteParticipantId: fromParticipantId,
         signalingState: pc.signalingState,
       });
 
-      this.ensureTransceiversAndTracks(pc, false);
+      this.ensureTransceiversAndTracks(pc);
 
       await this.flushPendingCandidates(fromParticipantId, pc);
 
       const answer = await pc.createAnswer();
-      console.log('[WebRTC DIAG] ANSWER_CREATED', {
+      if (import.meta.env.DEV) console.debug('[WebRTC DIAG] ANSWER_CREATED', {
         peerDebugId,
         signalingState: pc.signalingState,
       });
@@ -617,7 +652,7 @@ export class VideoCallManager {
       await pc.setLocalDescription(answer);
 
       if (pc.localDescription) {
-        console.log('[WebRTC DIAG] ANSWER_SENT', {
+        if (import.meta.env.DEV) console.debug('[WebRTC DIAG] ANSWER_SENT', {
           peerDebugId,
           localParticipantId: this.localParticipantId,
           remoteParticipantId: fromParticipantId,
@@ -647,7 +682,7 @@ export class VideoCallManager {
     const peerDebugId = this.getPeerDebugId(fromParticipantId);
     const state = this.getPeerNegotiationState(fromParticipantId);
     const pc = this.peerConnections.get(fromParticipantId);
-    console.log('[WebRTC DIAG] ANSWER_RECEIVED', {
+    if (import.meta.env.DEV) console.debug('[WebRTC DIAG] ANSWER_RECEIVED', {
       peerDebugId,
       localParticipantId: this.localParticipantId,
       remoteParticipantId: fromParticipantId,
@@ -661,7 +696,8 @@ export class VideoCallManager {
       if (pc.signalingState === 'have-local-offer') {
         state.isSettingRemoteAnswerPending = true;
         await pc.setRemoteDescription(new RTCSessionDescription(sdp as RTCSessionDescriptionInit));
-        console.log('[WebRTC DIAG] REMOTE_ANSWER_SET', {
+      this.logAudioDiagnostics('REMOTE_ANSWER_SET', { peerId: fromParticipantId, type: sdp.type, audioSections: (sdp.sdp?.match(/^m=audio.*$/gm) || []).map((line) => line.slice(0, 120)), directions: (sdp.sdp?.match(/^(a=(sendrecv|sendonly|recvonly|inactive))$/gm) || []) });
+        if (import.meta.env.DEV) console.debug('[WebRTC DIAG] REMOTE_ANSWER_SET', {
           peerDebugId,
           localParticipantId: this.localParticipantId,
           remoteParticipantId: fromParticipantId,
@@ -680,7 +716,7 @@ export class VideoCallManager {
     fromParticipantId: string,
     candidate: RTCIceCandidateInitLike
   ): Promise<void> {
-    console.log('[WebRTC DIAG] ICE_CANDIDATE_RECEIVED', {
+    if (import.meta.env.DEV) console.debug('[WebRTC DIAG] ICE_CANDIDATE_RECEIVED', {
       localParticipantId: this.localParticipantId,
       remoteParticipantId: fromParticipantId,
     });
@@ -690,7 +726,7 @@ export class VideoCallManager {
     if (pc && pc.remoteDescription && pc.remoteDescription.type) {
       try {
         await pc.addIceCandidate(new RTCIceCandidate(candidate as RTCIceCandidateInit));
-        console.log('[WebRTC DIAG] ICE_CANDIDATE_ADDED', {
+        if (import.meta.env.DEV) console.debug('[WebRTC DIAG] ICE_CANDIDATE_ADDED', {
           localParticipantId: this.localParticipantId,
           remoteParticipantId: fromParticipantId,
         });
@@ -701,7 +737,7 @@ export class VideoCallManager {
         });
       }
     } else {
-      console.log('[WebRTC DIAG] ICE_CANDIDATE_BUFFERED', {
+      if (import.meta.env.DEV) console.debug('[WebRTC DIAG] ICE_CANDIDATE_BUFFERED', {
         localParticipantId: this.localParticipantId,
         remoteParticipantId: fromParticipantId,
       });
@@ -713,7 +749,7 @@ export class VideoCallManager {
 
   public closePeerConnection(participantId: string) {
     const peerDebugId = this.getPeerDebugId(participantId);
-    console.log('[WebRTC DIAG] PC_CLOSED', {
+    if (import.meta.env.DEV) console.debug('[WebRTC DIAG] PC_CLOSED', {
       peerDebugId,
       localParticipantId: this.localParticipantId,
       remoteParticipantId: participantId,
@@ -790,10 +826,10 @@ export class VideoCallManager {
   }
 
   public setupTransceivers(pc: RTCPeerConnection) {
-    this.ensureTransceiversAndTracks(pc, true);
+    this.ensureTransceiversAndTracks(pc);
   }
 
-  public ensureTransceiversAndTracks(pc: RTCPeerConnection, isOfferer: boolean = true) {
+  public ensureTransceiversAndTracks(pc: RTCPeerConnection) {
     try {
       const activeTransceivers = pc.getTransceivers().filter((t) => !(t as any).stopped);
 
@@ -839,7 +875,7 @@ export class VideoCallManager {
     } catch {}
   }
 
-  private getOrCreatePeerConnection(targetParticipantId: string, isOfferer: boolean = true): RTCPeerConnection {
+  private getOrCreatePeerConnection(targetParticipantId: string): RTCPeerConnection {
     let pc = this.peerConnections.get(targetParticipantId);
     if (pc) return pc;
 
@@ -851,7 +887,7 @@ export class VideoCallManager {
 
     pc = new RTCPeerConnection(configuration);
 
-    console.log('[WebRTC DIAG] PC_CREATED', {
+    if (import.meta.env.DEV) console.debug('[WebRTC DIAG] PC_CREATED', {
       peerDebugId,
       localParticipantId: this.localParticipantId,
       remoteParticipantId: targetParticipantId,
@@ -860,7 +896,7 @@ export class VideoCallManager {
     });
 
     // Setup transceivers and attach local media if offerer
-    this.ensureTransceiversAndTracks(pc, isOfferer);
+    this.ensureTransceiversAndTracks(pc);
 
     pc.onicecandidate = (event) => {
       if (event.candidate) {
@@ -868,14 +904,14 @@ export class VideoCallManager {
         const match = candStr.match(/typ\s+(host|srflx|relay)/i);
         const candidateType = match ? match[1].toLowerCase() : 'host';
 
-        console.log('[WebRTC DIAG] ICE_CANDIDATE_GENERATED', {
+        if (import.meta.env.DEV) console.debug('[WebRTC DIAG] ICE_CANDIDATE_GENERATED', {
           localParticipantId: this.localParticipantId,
           remoteParticipantId: targetParticipantId,
           candidateType,
           timestamp: Date.now(),
         });
 
-        console.log('[WebRTC DIAG] ICE_CANDIDATE_SENT', {
+        if (import.meta.env.DEV) console.debug('[WebRTC DIAG] ICE_CANDIDATE_SENT', {
           localParticipantId: this.localParticipantId,
           remoteParticipantId: targetParticipantId,
         });
@@ -893,7 +929,7 @@ export class VideoCallManager {
     };
 
     pc.ontrack = (event) => {
-      console.log('[WebRTC DIAG] REMOTE_TRACK_RECEIVED', {
+      if (import.meta.env.DEV) console.debug('[WebRTC DIAG] REMOTE_TRACK_RECEIVED', {
         peerDebugId,
         localParticipantId: this.localParticipantId,
         remoteParticipantId: targetParticipantId,
@@ -902,6 +938,7 @@ export class VideoCallManager {
         readyState: event.track?.readyState,
         enabled: event.track?.enabled,
         streamsLength: event.streams?.length || 0,
+        settings: event.track?.getSettings?.(),
       });
 
       let stream: MediaStream | null = event.streams && event.streams[0] ? event.streams[0] : null;
@@ -926,7 +963,7 @@ export class VideoCallManager {
 
       const notifyStream = () => {
         if (stream) {
-          console.log('[WebRTC DIAG] REMOTE_STREAM_READY', {
+          if (import.meta.env.DEV) console.debug('[WebRTC DIAG] REMOTE_STREAM_READY', {
             peerDebugId,
             remoteParticipantId: targetParticipantId,
             streamId: stream.id,
@@ -940,8 +977,10 @@ export class VideoCallManager {
       notifyStream();
 
       if (event.track) {
+        event.track.onmute = () => this.logAudioDiagnostics('REMOTE_TRACK_MUTED', { peerId: targetParticipantId, trackId: event.track?.id, kind: event.track?.kind });
+        event.track.onended = () => this.logAudioDiagnostics('REMOTE_TRACK_ENDED', { peerId: targetParticipantId, trackId: event.track?.id, kind: event.track?.kind });
         event.track.onunmute = () => {
-          console.log('[WebRTC DIAG] TRACK_UNMUTED', {
+          if (import.meta.env.DEV) console.debug('[WebRTC DIAG] TRACK_UNMUTED', {
             peerDebugId,
             remoteParticipantId: targetParticipantId,
             kind: event.track?.kind,
@@ -954,7 +993,7 @@ export class VideoCallManager {
 
     pc.onconnectionstatechange = () => {
       if (!pc) return;
-      console.log('[WebRTC DIAG] CONNECTION_STATE_CHANGE', {
+      if (import.meta.env.DEV) console.debug('[WebRTC DIAG] CONNECTION_STATE_CHANGE', {
         peerDebugId,
         connectionState: pc.connectionState,
         signalingState: pc.signalingState,
@@ -969,14 +1008,14 @@ export class VideoCallManager {
 
     pc.oniceconnectionstatechange = () => {
       if (!pc) return;
-      console.log('[WebRTC DIAG] ICE_STATE', {
+      if (import.meta.env.DEV) console.debug('[WebRTC DIAG] ICE_STATE', {
         localParticipantId: this.localParticipantId,
         remoteParticipantId: targetParticipantId,
         state: pc.iceConnectionState,
       });
 
       if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
-        console.log('[WebRTC DIAG] ICE_CONNECTED', {
+        if (import.meta.env.DEV) console.debug('[WebRTC DIAG] ICE_CONNECTED', {
           peerDebugId,
           participantId: targetParticipantId,
           iceState: pc.iceConnectionState,
@@ -1019,7 +1058,7 @@ export class VideoCallManager {
     for (const cand of candidates) {
       try {
         await pc.addIceCandidate(new RTCIceCandidate(cand as RTCIceCandidateInit));
-        console.log('[WebRTC DIAG] ICE_CANDIDATE_ADDED', {
+        if (import.meta.env.DEV) console.debug('[WebRTC DIAG] ICE_CANDIDATE_ADDED', {
           localParticipantId: this.localParticipantId,
           remoteParticipantId: participantId,
         });

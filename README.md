@@ -4,6 +4,7 @@
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20.0.0-339933?logo=node.js)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript)](https://www.typescriptlang.org/)
 [![Prisma](https://img.shields.io/badge/Prisma-6.12-2D3748?logo=prisma)](https://www.prisma.io/)
+[![CI](https://github.com/abbasahamed/cineva/actions/workflows/ci.yml/badge.svg?branch=feature%2Fui-polish)](https://github.com/abbasahamed/cineva/actions/workflows/ci.yml)
 
 **CINEVA** is a self-hosted watch-party application designed for synchronized movie playback with remote friends. Built as a TypeScript monorepo with React, Vite, Node.js, Express, Socket.IO, and Prisma, CINEVA enables a host to stream movies directly from their personal computer to guests anywhere in the world.
 
@@ -21,7 +22,7 @@ The core architecture is strictly self-hosted: media files are stored, processed
 | Room Creation & Media Staging | Join Watch Party |
 | :---: | :---: |
 | ![Create Room](docs/screenshots/create-room.png) | ![Join Room](docs/screenshots/join-room.png) |
-| *Host studio with local drag-and-drop video upload up to 5 GB* | *Invite code joining interface with instant session restoration* |
+| *Host studio with local drag-and-drop video upload up to 15 GB* | *Invite code joining interface with instant session restoration* |
 
 ---
 
@@ -52,8 +53,8 @@ CINEVA takes a different approach:
 - **Late-Join Synchronization**: Guests joining mid-movie immediately calculate the current playhead position from the server room clock and buffer the correct video frame without restarting.
 - **Local Media Storage**:
   - Direct local file storage on host disk (`apps/server/uploads/`).
-  - Supports video files up to 5 GB (`.mp4`, `.webm`, `.mkv`, `.mov`, `.ogg`).
-  - Disk quota protection (default 20 GB ceiling) prevents storage exhaustion.
+  - Supports video files up to 15 GB (`.mp4`, `.webm`, `.mkv`, `.mov`, `.ogg`).
+  - Disk quota protection (default 40 GB ceiling) prevents storage exhaustion.
   - HTTP 206 Partial Content range requests for seeking.
 - **FFmpeg & FFprobe Integration**:
   - Automatic codec inspection and container validation.
@@ -61,13 +62,13 @@ CINEVA takes a different approach:
   - Generates adaptive HLS playlists with subtitle and audio track extraction where supported.
 - **Instant Demo Trailer**: Includes a 1-click test environment pre-loaded with an sample video for immediate testing without personal media files.
 - **Real-Time Room Chat**: Low-latency WebSocket chat scoped to the active room, featuring input sanitization, rate limiting, and host badges.
-- **WebRTC Voice & Video Calling**: Peer-to-peer mesh signaling (via public Google STUN servers) allows participants to see and talk to each other alongside movie playback, complete with microphone/camera toggles and a fullscreen participant gallery. (Mesh architecture is suited for small groups of 2–5 peers; restrictive symmetric NATs without a TURN server may limit connectivity).
+- **WebRTC Voice & Video Calling**: Peer-to-peer mesh signaling (via public Google STUN servers) allows participants to see and talk to each other alongside movie playback, complete with microphone/camera toggles and a fullscreen participant gallery. (Mesh architecture is suited for small groups of 2–5 peers; restrictive symmetric NATs without a TURN server may limit connectivity. To add TURN, set `VITE_WEBRTC_ICE_SERVERS` to a JSON array of `RTCIceServer` entries before building the web app).
 - **Granular Room Permissions**:
   - Host controls playback by default.
   - Host can toggle "Allow Guest Controls" to permit remote play/pause/seek.
   - Host can kick participants or end the screening room at any time.
 - **One-Command Remote Sharing**: Automated script (`npm run start:share`) builds packages, launches the server, acquires a macOS keep-awake lock (`caffeinate`), and establishes a public HTTPS tunnel with Cloudflare or Pinggy fallback.
-- **System Diagnostics Endpoint**: Safe diagnostics route (`/api/system/diagnostics`) reports FFmpeg availability, disk headroom, and transcoding self-test results without exposing credentials.
+- **System Diagnostics Endpoint**: Safe diagnostics route (`/api/system/diagnostics`) reports FFmpeg availability, disk headroom, and transcoding self-test results without exposing credentials. It only answers requests made directly on the host machine (`http://localhost:4000`), never through the tunnel or LAN.
 
 ---
 
@@ -78,9 +79,9 @@ CINEVA is organized as an npm workspaces monorepo:
 ```
 cineva/
 ├── apps/
-│   ├── web/                    # React 19 + Vite 6 + Tailwind CSS Frontend SPA
+│   ├── web/                    # React 18 + Vite 6 + Tailwind CSS frontend SPA
 │   │   ├── src/
-│   │   │   ├── components/     # VideoPlayer, Navbar, ChatPanel, FileRow, Dropzone
+│   │   │   ├── components/     # Shared UI kit (Button, Dropzone, FileRow, Toast, BottomSheet)
 │   │   │   ├── features/video/ # WebRTC VideoCallManager, ParticipantGalleryModal
 │   │   │   ├── hooks/          # useSyncWatch (NTP drift correction loop, socket events)
 │   │   │   ├── pages/          # LandingPage, CreateRoomPage, JoinRoomPage, WatchRoomPage
@@ -115,8 +116,8 @@ cineva/
 
 ### Key Technologies
 
-- **Frontend**: React 19, TypeScript, Vite 6, Tailwind CSS 3, Lucide React, Socket.IO Client.
-- **Backend**: Node.js 20+, Express 4, Socket.IO 4, Prisma ORM 6, Multer, Fluent-FFmpeg, Express Rate Limit.
+- **Frontend**: React 18, TypeScript, Vite 6, Tailwind CSS 3, hls.js, Lucide React, Socket.IO Client.
+- **Backend**: Node.js 20+, Express 4, Socket.IO 4, Prisma ORM 6, Multer, Zod, Helmet, Express Rate Limit, FFmpeg (spawned directly).
 - **Database**: SQLite (default local development database at `apps/server/prisma/dev.db`) or PostgreSQL.
 - **Media Engine**: Local FFmpeg & FFprobe binaries with HTTP 206 Partial Content byte-range streaming.
 - **Networking**: Cloudflare Quick Tunnels (`trycloudflare.com`) or Pinggy SSH (`free.pinggy.io`) for remote HTTPS access.
@@ -176,8 +177,8 @@ CLIENT_URL=http://localhost:5173
 ALLOWED_ORIGINS=http://localhost:5173,https://cineva.app
 DATABASE_URL="file:./dev.db"
 MEDIA_STORAGE_PATH=./uploads
-MAX_FILE_SIZE_MB=5120
-MAX_TOTAL_STORAGE_GB=20
+MAX_FILE_SIZE_MB=15360
+MAX_TOTAL_STORAGE_GB=40
 ENABLE_TUNNEL=true
 KEEP_AWAKE=true
 ```
@@ -225,7 +226,7 @@ npm run dev:web
 2. **Open the Application**: Navigate to `http://localhost:5173` (or your public tunnel URL) in your browser.
 3. **Create a Watch Room**: Click **Create room**, enter your display name (e.g., "Abbas"), and optionally enter a room title.
 4. **Select Media**:
-   - Drag and drop your video file (MP4, WebM, MKV, MOV up to 5 GB).
+   - Drag and drop your video file (MP4, WebM, MKV, MOV up to 15 GB).
    - Alternatively, click **Or use sample HD demo video** to test immediately with the included sample trailer.
 5. **Prepare Media**: Click **Create Room**. The backend validates the video format and stages it for streaming.
 6. **Invite Friends**: Copy the generated invite link or click the WhatsApp share button.
@@ -247,8 +248,8 @@ npm run dev:web
 All uploaded videos reside on the host's machine in `apps/server/uploads/`. CINEVA does not upload your movies to AWS, Backblaze, Cloudflare, or any external object storage service. When a room expires or is ended by the host, staged media files are automatically cleaned up.
 
 ### Upload Limits and Disk Safeguards
-- **Per-file limit**: 5 GB (`MAX_FILE_SIZE_MB=5120`).
-- **Total quota**: 20 GB (`MAX_TOTAL_STORAGE_GB=20`). The server checks available disk space before accepting uploads to prevent filling the host's storage.
+- **Per-file limit**: 15 GB (`MAX_FILE_SIZE_MB=15360`).
+- **Total quota**: 40 GB (`MAX_TOTAL_STORAGE_GB=40`). The server checks available disk space before accepting uploads to prevent filling the host's storage.
 
 ### Host Bandwidth and Network Requirements
 Because video bytes stream directly from the host machine to every guest, the host's home internet upload speed dictates playback quality and the number of simultaneous viewers. Self-hosting shifts availability, bandwidth, storage, and security responsibilities to the host. For streaming 1080p video to 3–5 remote guests, an upload bandwidth of at least 25–50 Mbps is recommended.
@@ -277,8 +278,8 @@ If the host's laptop goes to sleep or loses Wi-Fi connection, the server will st
 | `ALLOWED_ORIGINS` | Comma-separated list of allowed CORS origins | No | `http://localhost:5173,https://cineva.app` |
 | `DATABASE_URL` | Prisma database connection string | Yes | `"file:./dev.db"` (or PostgreSQL URL) |
 | `MEDIA_STORAGE_PATH` | Local disk directory for video staging | No | `./uploads` |
-| `MAX_FILE_SIZE_MB` | Maximum video file upload size in MB | No | `5120` (5 GB) |
-| `MAX_TOTAL_STORAGE_GB`| Maximum total disk space allocated for uploads | No | `20` (20 GB) |
+| `MAX_FILE_SIZE_MB` | Maximum video file upload size in MB | No | `15360` (15 GB) |
+| `MAX_TOTAL_STORAGE_GB`| Maximum total disk space allocated for uploads | No | `40` (40 GB) |
 | `ENABLE_TUNNEL` | Automatically spawn public tunnel on startup | No | `true` |
 | `KEEP_AWAKE` | Prevent macOS system sleep during playback | No | `true` |
 
@@ -319,7 +320,7 @@ CINEVA separates the user interface from the stateful media backend:
 │         Static Frontend         │           │        Self-Hosted Host          │
 │   (Vercel or Local Vite SPA)    │           │      (Personal Mac / VPS)        │
 │                                 │           │                                  │
-│  • React 19 UI                  │  HTTPS    │  • Node.js + Express API         │
+│  • React 18 UI                  │  HTTPS    │  • Node.js + Express API         │
 │  • WebRTC Media Controls        │──────────>│  • Socket.IO NTP Sync Engine     │
 │  • Local Drift Correction Loop  │  WSS      │  • Local Disk Storage (./uploads)│
 │                                 │           │  • FFmpeg Transcoding Pipeline   │

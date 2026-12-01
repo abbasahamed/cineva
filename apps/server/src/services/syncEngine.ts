@@ -54,14 +54,15 @@ export class SynchronizationEngine {
     const state = this.getOrCreateState(roomId);
     
     // If client supplied a position (e.g. Host clicked play at specific position), update position
-    const currentPosition = typeof clientReportedPosition === 'number' && !isNaN(clientReportedPosition)
-      ? Math.max(0, clientReportedPosition)
+    const currentPosition = Number.isFinite(clientReportedPosition)
+      ? Math.max(0, clientReportedPosition as number)
       : this.calculateCurrentPosition(roomId, now);
 
     state.isPlaying = true;
     state.position = currentPosition;
     state.lastUpdatedAt = now;
-    if (typeof playbackRate === 'number' && playbackRate > 0) {
+    // Same bounds as RatePayloadSchema; browsers throw on extreme playbackRate values.
+    if (typeof playbackRate === 'number' && Number.isFinite(playbackRate) && playbackRate >= 0.25 && playbackRate <= 4) {
       state.playbackRate = playbackRate;
     }
     state.version += 1;
@@ -75,8 +76,8 @@ export class SynchronizationEngine {
   pause(roomId: string, clientReportedPosition?: number, now: number = Date.now()): PlaybackState {
     const state = this.getOrCreateState(roomId);
 
-    const currentPosition = typeof clientReportedPosition === 'number' && !isNaN(clientReportedPosition)
-      ? Math.max(0, clientReportedPosition)
+    const currentPosition = Number.isFinite(clientReportedPosition)
+      ? Math.max(0, clientReportedPosition as number)
       : this.calculateCurrentPosition(roomId, now);
 
     state.isPlaying = false;

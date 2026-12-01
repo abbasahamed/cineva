@@ -5,11 +5,14 @@ import path from "path";
 import rateLimit from "express-rate-limit";
 import { roomManager } from "../services/roomManager.js";
 import { mediaJobQueue } from "../services/media/mediaJobQueue.js";
+import { mediaStorage } from "../services/mediaStorage.js";
 import { CONFIG } from "../config.js";
 import { getClientIp } from "../utils/clientIp.js";
 import { checkUploadDiskQuota } from "../utils/diskQuota.js";
+import { logger } from '../utils/logger.js';
 
 const router = express.Router();
+const uploadLocks = new Set<string>();
 
 const uploadLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -66,7 +69,7 @@ const upload = multer({
     fieldNestingDepth: 0,
     fieldArrayIndexLimit: 0,
   },
-  fileFilter: (_req, file, cb) => {
+  fileFilter: (req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
     if (!ALLOWED_EXTENSIONS.has(ext)) {
       return cb(new Error("Invalid video extension. Supported formats: MP4, WebM, MKV, MOV, OGG."));
@@ -77,9 +80,26 @@ const upload = multer({
         return cb(new Error("Invalid video MIME type."));
       }
     }
-    cb(null, true);
+    // Authorize before a single byte hits disk: roomId/sessionId fields must precede the file part.
+    const { roomId, sessionId } = req.body || {};
+    if (typeof roomId !== "string" || typeof sessionId !== "string" || !roomId || !sessionId) {
+      return cb(httpError(400, "Missing roomId or sessionId (they must be sent before the video field)"));
+    }
+    const declaredBytes = Number(req.headers["content-length"]);
+    if (Number.isFinite(declaredBytes) && declaredBytes > 0) {
+      const quota = checkUploadDiskQuota(declaredBytes);
+      if (!quota.allowed) return cb(httpError(507, quota.error || "Insufficient storage"));
+    }
+    roomManager.isHost(roomId, sessionId).then(
+      (isHost) => (isHost ? cb(null, true) : cb(httpError(403, "Only the host is authorized to upload media"))),
+      (err) => cb(err),
+    );
   },
 });
+
+function httpError(status: number, message: string): Error {
+  return Object.assign(new Error(message), { status });
+}
 
 /**
  * POST /api/media/upload
@@ -94,17 +114,19 @@ router.post(
     upload.single("video")(req, res, (err) => {
       if (err) {
         if (err.code === "LIMIT_FILE_SIZE") {
-          return res.status(400).json({ error: "Video exceeds the 15GB upload limit" });
+          return res.status(400).json({ error: `Video exceeds the ${Math.round(CONFIG.MAX_FILE_SIZE_MB / 1024)}GB upload limit` });
         }
-        return res.status(400).json({ error: err.message || "File upload error" });
+        return res.status(typeof err.status === "number" ? err.status : 400).json({ error: err.message || "File upload error" });
       }
       next();
     });
   },
   async (req: Request, res: Response) => {
     const uploadedPath = req.file?.path;
+    let uploadLockRoomId: string | undefined;
     try {
       const roomId = req.body.roomId;
+      uploadLockRoomId = roomId;
       const sessionId = req.body.sessionId;
       const customTitle = req.body.title;
 
@@ -126,10 +148,18 @@ router.post(
         return;
       }
 
+      if (uploadLocks.has(roomId)) {
+        if (uploadedPath) await fs.promises.unlink(uploadedPath).catch(() => {});
+        res.status(409).json({ error: "Another upload is already being registered for this room" });
+        return;
+      }
+      uploadLocks.add(roomId);
+
       // Automatically prune inactive rooms and orphaned uploads before quota check
       await roomManager.pruneStaleRooms().catch(() => {});
 
-      const quota = checkUploadDiskQuota(req.file.size);
+      // The upload already sits in uploads/temp and is counted by the directory scan.
+      const quota = checkUploadDiskQuota(0);
       if (!quota.allowed) {
         if (uploadedPath) await fs.promises.unlink(uploadedPath).catch(() => {});
         res.status(507).json({ error: quota.error });
@@ -153,12 +183,39 @@ router.post(
 
       const title = customTitle || safeName.replace(/\.[^/.]+$/, "").replace(/[_-]/g, " ");
 
-      // Enqueue background processing
-      await mediaJobQueue
-        .enqueueMediaProcessing(roomId, req.file.path, safeName, title)
-        .catch((err: any) => {
-          console.error("Failed to enqueue media job:", err);
+      // Enqueue background processing. A successful upload response means the job
+      // was accepted; never report success when queue registration failed.
+      try {
+        const acceptance = await roomManager.withMediaLock(roomId, async () => {
+          if (!(await roomManager.isRoomActive(roomId))) {
+            const error = new Error('Cannot process media: room is not active');
+            (error as any).statusCode = 409;
+            throw error;
+          }
+          const currentRoom = await roomManager.getRoomInfo(roomId);
+          if (currentRoom?.media) {
+            const oldMedia = currentRoom.media as any;
+            const oldKeys = [oldMedia.storageKey, oldMedia.originalStorageKey, oldMedia.playbackStorageKey];
+            for (const key of oldKeys) {
+              if (key && typeof key === 'string' && !key.startsWith('demo') && !key.startsWith('pending_')) {
+                mediaStorage.deleteFile(key).catch(() => {});
+              }
+            }
+          }
+          return mediaJobQueue.enqueueMediaProcessing(roomId, req.file!.path, safeName, title);
         });
+        if (!acceptance?.accepted) throw new Error("Media processing queue rejected the upload");
+      } catch (err: any) {
+        if (uploadedPath && err?.ownership !== 'uncertain') await fs.promises.unlink(uploadedPath).catch(() => {});
+        logger.error('media_enqueue_failed', { roomId, message: err?.message || String(err), sourcePreserved: err?.ownership === 'uncertain' });
+        const message = err?.message || "Media processing queue unavailable";
+        const status = err?.statusCode || (/room (has been terminated|is not active|already has media)/i.test(message) ? 409 : 503);
+        res.status(status).json({ error: message });
+        uploadLocks.delete(roomId);
+        return;
+      }
+
+      uploadLocks.delete(roomId);
 
       res.status(201).json({
         status: "processing",
@@ -167,8 +224,9 @@ router.post(
         filename: safeName,
       });
     } catch (err: any) {
+      if (uploadLockRoomId) uploadLocks.delete(uploadLockRoomId);
       if (uploadedPath) await fs.promises.unlink(uploadedPath).catch(() => {});
-      console.error("Media upload error:", err.message);
+      logger.error('media_upload_failed', { message: err?.message });
       res.status(err.status || 500).json({
         error:
           CONFIG.NODE_ENV === "production"

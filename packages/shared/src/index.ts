@@ -35,7 +35,8 @@ export const DEFAULT_DRIFT_CONFIG: DriftCorrectionConfig = {
 
 export interface ParticipantInfo {
   id: string;
-  sessionId: string;
+  /** Present only for the requesting participant in a private snapshot/join response; never for other participants. */
+  sessionId?: string;
   displayName: string;
   isHost: boolean;
   joinedAt: string;
@@ -139,7 +140,6 @@ export interface RoomInfo {
   roomCode: string;
   name: string;
   hostParticipantId: string;
-  hostSessionId: string;
   media?: MediaInfo | null;
   settings: RoomSettings;
   createdAt: string;
@@ -314,7 +314,7 @@ export type CreateRoomInput = z.input<typeof CreateRoomSchema>;
 export const JoinRoomSchema = z.object({
   roomCode: z.string().trim().min(4, 'Invalid room code').max(10, 'Invalid room code').toUpperCase(),
   displayName: z.string().trim().min(1, 'Display name is required').max(30, 'Display name too long'),
-  sessionId: z.string().optional(),
+  sessionId: z.string().max(128).optional(),
 });
 
 export type JoinRoomInput = z.infer<typeof JoinRoomSchema>;

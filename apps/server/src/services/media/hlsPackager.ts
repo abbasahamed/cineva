@@ -4,10 +4,9 @@ import path from 'path';
 import fs from 'fs';
 import util from 'util';
 import { logger } from '../../utils/logger.js';
-import { tempFileLifecycle } from './tempFileLifecycle.js';
-import { MediaAnalysis, MediaStreamInfo } from './mediaAnalyzer.js';
+import { MediaAnalysis } from './mediaAnalyzer.js';
 import { buildTrackManifest, formatLanguageName } from './trackManifest.js';
-import { TrackManifest, AudioTrackInfo, SubtitleTrackInfo } from '@cineva/shared';
+import { TrackManifest, SubtitleTrackInfo } from '@cineva/shared';
 
 const execFilePromise = util.promisify(execFile);
 
@@ -128,7 +127,6 @@ export class HlsPackager {
     }
 
     // 1. Extract all text subtitle tracks in parallel
-    const subtitleStreams = analysis.streams.filter((s) => s.codecType === 'subtitle');
     const extractedSubtitles: Array<{ streamIndex: number; filename: string; vttPath: string; subTrack: SubtitleTrackInfo }> = [];
     const subtitleManifestUrls: Record<number, string> = {};
 
@@ -380,7 +378,8 @@ export class HlsPackager {
 
       let stderrOutput = '';
       ffmpeg.stderr.on('data', (chunk: Buffer) => {
-        stderrOutput += chunk.toString('utf-8');
+        // Only the tail is used for error reports; keep it bounded for multi-hour encodes.
+        stderrOutput = (stderrOutput + chunk.toString('utf-8')).slice(-8192);
       });
 
       ffmpeg.on('error', (err) => {
@@ -662,7 +661,8 @@ export class HlsPackager {
       ];
 
       try {
-        const proc = spawn(getFfmpegPath(), ffmpegArgs, { stdio: ['ignore', 'ignore', 'pipe'] });
+        // stderr is never read; a piped-but-undrained stderr fills its buffer and stalls ffmpeg.
+        const proc = spawn(getFfmpegPath(), ffmpegArgs, { stdio: 'ignore' });
         const procKey = `${jobId}_${r.label}`;
         this.activeProcesses.set(procKey, proc);
 
@@ -706,34 +706,84 @@ export class HlsPackager {
   private cancelledJobs: Set<string> = new Set();
 
   /**
-   * Cancels an active HLS packaging job.
+   * Helper to await process exit/close with a bounded fallback timeout.
    */
-  cancelJob(jobId: string): boolean {
+  static async waitForProcessExit(proc: ChildProcess, timeoutMs = 2000): Promise<boolean> {
+    if (proc.exitCode !== null) {
+      return true;
+    }
+    return new Promise<boolean>((resolve) => {
+      let timer: NodeJS.Timeout | null = null;
+      let settled = false;
+
+      const finish = () => {
+        if (!settled) {
+          settled = true;
+          if (timer) clearTimeout(timer);
+          proc.removeListener('exit', finish);
+          proc.removeListener('close', finish);
+          proc.removeListener('error', finish);
+          resolve(true);
+        }
+      };
+
+      proc.once('exit', finish);
+      proc.once('close', finish);
+      proc.once('error', finish);
+
+      if (proc.exitCode !== null) {
+        finish();
+        return;
+      }
+
+      timer = setTimeout(() => {
+        logger.warn('[HlsPackager] Child process exit wait timed out; preserving files');
+        if (!settled) { settled = true; if (timer) clearTimeout(timer); resolve(false); }
+      }, timeoutMs);
+    });
+  }
+
+  /**
+   * Cancels an active HLS packaging job.
+   * Returns a promise resolving after all matching processes have exited or timed out.
+   */
+  async cancelJob(jobId: string): Promise<boolean> {
     this.cancelledJobs.add(jobId);
-    let cancelled = false;
+    const procsToAwait: ChildProcess[] = [];
+
     for (const [key, proc] of this.activeProcesses.entries()) {
       if (key === jobId || key.startsWith(`${jobId}_`)) {
         try {
           proc.kill('SIGKILL');
-          cancelled = true;
         } catch {}
         this.activeProcesses.delete(key);
+        procsToAwait.push(proc);
       }
     }
-    return cancelled;
+
+    if (procsToAwait.length > 0) {
+      const exited = await Promise.all(procsToAwait.map((p) => HlsPackager.waitForProcessExit(p)));
+      return exited.every(Boolean);
+    }
+    return false;
   }
 
   /**
    * Cancels all active HLS packaging jobs on shutdown or sweep.
    */
-  cancelAllJobs(): number {
+  async cancelAllJobs(): Promise<number> {
     let count = 0;
+    const procsToAwait: ChildProcess[] = [];
     for (const [jobId, proc] of this.activeProcesses.entries()) {
       try {
         proc.kill('SIGKILL');
         count++;
       } catch {}
       this.activeProcesses.delete(jobId);
+      procsToAwait.push(proc);
+    }
+    if (procsToAwait.length > 0) {
+      await Promise.all(procsToAwait.map((p) => HlsPackager.waitForProcessExit(p)));
     }
     return count;
   }

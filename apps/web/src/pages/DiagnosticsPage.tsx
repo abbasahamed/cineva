@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Video, VideoOff, RefreshCw, Cpu, HardDrive, Shield, Activity, Play, Square, Layers } from 'lucide-react';
+import { Video, VideoOff, RefreshCw, Cpu, HardDrive, Shield, Activity, Play, Layers } from 'lucide-react';
 import { getIceServers } from '../features/video/iceConfig.js';
 
 interface TrackDiagnostic {
@@ -37,7 +37,6 @@ export const DiagnosticsPage: React.FC = () => {
 
   const [trackDiagnostics, setTrackDiagnostics] = useState<TrackDiagnostic[]>([]);
   const [webrtcStats, setWebrtcStats] = useState<WebRTCStatsSummary | null>(null);
-  const [systemTelemetry, setSystemTelemetry] = useState<any>(null);
 
   // Diagnostic counters
   const [trackCount, setTrackCount] = useState<number>(0);
@@ -46,7 +45,6 @@ export const DiagnosticsPage: React.FC = () => {
 
   // Toggle stress test state
   const [isStressTesting, setIsStressTesting] = useState<boolean>(false);
-  const [stressCycles, setStressCycles] = useState<number>(0);
   const [stressLog, setStressLog] = useState<string[]>([]);
 
   const localVideoRef = useRef<HTMLVideoElement>(null);
@@ -182,7 +180,7 @@ export const DiagnosticsPage: React.FC = () => {
     // Add local tracks to pc1
     let sendersTotal = 0;
     localStreamRef.current.getTracks().forEach((track) => {
-      const sender = pc1.addTrack(track, localStreamRef.current!);
+      pc1.addTrack(track, localStreamRef.current!);
       sendersTotal++;
     });
     setSenderCount(sendersTotal);
@@ -308,7 +306,6 @@ export const DiagnosticsPage: React.FC = () => {
 
     for (let i = 1; i <= 7; i++) {
       logs.push(`Cycle ${i}/7: Turning camera ON...`);
-      setStressCycles(i);
       setStressLog([...logs]);
 
       const constraints = getConstraints(selectedConstraint);

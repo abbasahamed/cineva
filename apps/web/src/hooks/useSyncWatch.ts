@@ -10,8 +10,17 @@ import {
   RoomStateSnapshot,
   SOCKET_EVENTS,
   calculateExpectedPosition,
-  DEFAULT_DRIFT_CONFIG,
 } from '@cineva/shared';
+
+const MAX_CHAT_MESSAGES = 500;
+const CHAT_ENTITIES: Record<string, string> = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#039;': "'" };
+
+// The server HTML-escapes chat for storage; React escapes again on render, so decode
+// once here (single pass, so "&amp;lt;" stays "&lt;") to avoid showing "don&#039;t".
+export function decodeChatMessage(message: ChatMessage): ChatMessage {
+  if (typeof message?.message !== 'string') return message;
+  return { ...message, message: message.message.replace(/&(?:amp|lt|gt|quot|#039);/g, (e) => CHAT_ENTITIES[e]) };
+}
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'ended' | 'error';
 
@@ -25,8 +34,8 @@ function dedupeParticipants(list: ParticipantInfo[]): ParticipantInfo[] {
   if (!Array.isArray(list)) return [];
   const map = new Map<string, ParticipantInfo>();
   for (const p of list) {
-    if (p && p.sessionId && p.isOnline !== false) {
-      map.set(p.sessionId, p);
+    if (p?.id && p.isOnline !== false) {
+      map.set(p.id, p);
     }
   }
   return Array.from(map.values());
@@ -37,6 +46,7 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [room, setRoom] = useState<RoomInfo | null>(null);
   const [participants, setParticipants] = useState<ParticipantInfo[]>([]);
+  const [myParticipantId, setMyParticipantId] = useState<string>('');
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [isHost, setIsHost] = useState<boolean>(false);
   const [canControl, setCanControl] = useState<boolean>(false);
@@ -62,13 +72,13 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
   const isTerminatedRef = useRef<boolean>(false);
 
   latestPlaybackRef.current = playback;
-  const lastAppliedVersionRef = useRef<number>(0);
+  const activeSeekTargetVersionRef = useRef<number>(0);
   const lastSeekTimeRef = useRef<number>(0);
   const lastActionTimeRef = useRef<number>(0);
   isHostRef.current = isHost;
   canControlRef.current = canControl;
 
-  // Apply playback state directly to HTML5 video element
+  // Apply playback state directly to HTML5 video element with optimized seek dispatch & diagnostics
   const applyPlaybackToVideo = useCallback((targetState: PlaybackState) => {
     const video = videoRef.current;
     if (!video || isSeekingLocallyRef.current) return;
@@ -92,7 +102,7 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
         const diffFromLocalSeek = Math.abs(expected - lastLocalSeekRef.current.targetTime);
         if (diffFromLocalSeek > 1.5 && targetState.version <= latestPlaybackRef.current.version) {
           if (process.env.NODE_ENV !== 'production') {
-            console.log('REMOTE_SEEK_IGNORED:', 'Stale server position predates local seek', {
+            if (import.meta.env.DEV) console.debug('REMOTE_SEEK_IGNORED:', 'Stale server position predates local seek', {
               incomingPosition: expected,
               localSeekTarget: lastLocalSeekRef.current.targetTime,
             });
@@ -107,7 +117,7 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
     const drift = Math.abs(video.currentTime - expected);
 
     if (process.env.NODE_ENV !== 'production') {
-      console.log('REMOTE_PLAYBACK:', {
+      if (import.meta.env.DEV) console.debug('REMOTE_PLAYBACK:', {
         serverCurrentTime: expected,
         localCurrentTime: video.currentTime,
         drift,
@@ -115,14 +125,71 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
       });
     }
 
+    // Helper to safely seek the video element without resetting if already at target
+    const executeSeek = (targetTime: number, version: number) => {
+      const now = Date.now();
+      const currentDrift = Math.abs(video.currentTime - targetTime);
+
+      // Track active seek target version to prevent older asynchronous seek callbacks from overwriting
+      if (version < activeSeekTargetVersionRef.current) {
+        return;
+      }
+      activeSeekTargetVersionRef.current = version;
+
+      if (currentDrift < 0.25) return; // Already on point
+
+      lastSeekTimeRef.current = now;
+
+      // Diagnostic logging for development measurement (measures seeked and playing resumption)
+      if (process.env.NODE_ENV !== 'production') {
+        const seekStart = performance.now();
+        const onSeeked = () => {
+          video.removeEventListener('seeked', onSeeked);
+          const seekedDuration = performance.now() - seekStart;
+          console.debug(`[SyncSeekDiagnostics] Seek executed in ${seekedDuration.toFixed(1)}ms to ${targetTime.toFixed(2)}s (v${version})`);
+        };
+        const onPlayingResumed = () => {
+          video.removeEventListener('playing', onPlayingResumed);
+          const totalDuration = performance.now() - seekStart;
+          console.debug(`[SyncSeekDiagnostics] Playback resumed in ${totalDuration.toFixed(1)}ms after seek to ${targetTime.toFixed(2)}s (v${version})`);
+        };
+        video.addEventListener('seeked', onSeeked, { once: true });
+        video.addEventListener('playing', onPlayingResumed, { once: true });
+      }
+
+      // Check if media metadata is available
+      if (video.readyState >= 1) {
+        try {
+          if ('fastSeek' in video && typeof (video as any).fastSeek === 'function') {
+            (video as any).fastSeek(targetTime);
+          } else {
+            video.currentTime = targetTime;
+          }
+        } catch {
+          video.currentTime = targetTime;
+        }
+      } else {
+        // Defer seek until metadata is loaded; check version token before applying
+        const onLoaded = () => {
+          video.removeEventListener('loadedmetadata', onLoaded);
+          if (version >= activeSeekTargetVersionRef.current) {
+            try {
+              video.currentTime = targetTime;
+            } catch {}
+          }
+        };
+        video.addEventListener('loadedmetadata', onLoaded, { once: true });
+      }
+    };
+
     if (targetState.isPlaying) {
       if (drift > 0.3) {
-        video.currentTime = expected;
+        executeSeek(expected, targetState.version);
       }
       video.playbackRate = targetState.playbackRate;
       const delay = Math.max(0, targetState.lastUpdatedAt - estimatedServerNow);
       const executePlay = () => {
-        if (!videoRef.current || !latestPlaybackRef.current.isPlaying) return;
+        if (!videoRef.current || !targetState.isPlaying) return;
         const playPromise = videoRef.current.play();
         if (playPromise !== undefined) {
           playPromise.catch((err) => {
@@ -144,7 +211,7 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
         }
       };
 
-      if (delay > 0 && delay <= 400) {
+      if (delay > 0 && delay <= 200) {
         setTimeout(executePlay, delay);
       } else {
         executePlay();
@@ -152,7 +219,7 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
     } else {
       video.pause();
       if (drift > 0.3) {
-        video.currentTime = expected;
+        executeSeek(expected, targetState.version);
       }
     }
   }, []);
@@ -174,23 +241,22 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
 
     const onConnectError = (err: any) => {
       console.error('Socket connection error:', err);
-      setConnectionStatus('error');
-      setErrorMessage(err.message || 'Unable to connect to synchronization server');
+      // Retain or enter reconnecting state so Socket.IO can auto-reconnect without cancelling room or deleting files
+      setConnectionStatus('reconnecting');
+      setErrorMessage(err.message || 'Connecting to synchronization server...');
     };
 
     const onRoomState = (snapshot: RoomStateSnapshot) => {
       setConnectionStatus('connected');
       setRoom(snapshot.room);
       setParticipants(dedupeParticipants(snapshot.participants));
+      setMyParticipantId(snapshot.myParticipantId || '');
 
       // Authoritative Host Determination:
-      // 1. Check if the authoritative room.hostSessionId matches the client sessionId
-      // 2. Check if the participant matching client sessionId has isHost === true
-      // 3. Fallback to snapshot.isHost if explicit boolean
+      // The server calculates host status; room DTOs never contain the host credential.
       const hostStatus =
-        (snapshot.room?.hostSessionId ? snapshot.room.hostSessionId === sessionId : false) ||
-        (snapshot.participants?.find((p) => p.sessionId === sessionId)?.isHost ?? false) ||
-        (snapshot.isHost === true);
+        snapshot.isHost === true ||
+        (snapshot.participants?.find((p) => p.id === snapshot.myParticipantId)?.isHost ?? false);
 
       setIsHost(hostStatus);
       setCanControl(hostStatus || (snapshot.room?.settings?.allowGuestControl ?? false));
@@ -219,7 +285,7 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
     const onParticipantJoined = (data: { participant: ParticipantInfo; participants: ParticipantInfo[] }) => {
       const deduped = dedupeParticipants(data.participants);
       setParticipants(deduped);
-      const me = deduped.find((p) => p.sessionId === sessionId);
+      const me = deduped.find((p) => p.id === myParticipantId);
       if (me) {
         const hostStatus = me.isHost || isHostRef.current;
         setIsHost(hostStatus);
@@ -227,10 +293,10 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
       }
     };
 
-    const onParticipantLeft = (data: { sessionId: string; participants: ParticipantInfo[] }) => {
+    const onParticipantLeft = (data: { participantId?: string; participants: ParticipantInfo[] }) => {
       const deduped = dedupeParticipants(data.participants);
       setParticipants(deduped);
-      const me = deduped.find((p) => p.sessionId === sessionId);
+      const me = deduped.find((p) => p.id === myParticipantId);
       if (me) {
         const hostStatus = me.isHost || isHostRef.current;
         setIsHost(hostStatus);
@@ -241,7 +307,7 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
     const onParticipantKicked = (data: { kickedParticipantId: string; participants: ParticipantInfo[] }) => {
       const deduped = dedupeParticipants(data.participants);
       setParticipants(deduped);
-      const myId = deduped.find((p) => p.sessionId === sessionId)?.id;
+      const myId = myParticipantId;
       if (data.kickedParticipantId === myId) {
         setConnectionStatus('ended');
         setErrorMessage('You have been removed from this room by the host.');
@@ -275,7 +341,7 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
         }
         return next;
       });
-      const hostStatus = (data.room?.hostSessionId ? data.room.hostSessionId === sessionId : false) || isHostRef.current;
+      const hostStatus = isHostRef.current;
       setIsHost(hostStatus);
       setCanControl(hostStatus || (data.room?.settings?.allowGuestControl ?? false));
     };
@@ -300,16 +366,16 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
 
     const onRoomNotFound = (data: { message: string }) => {
       isTerminatedRef.current = true;
-      setConnectionStatus('error');
+      setConnectionStatus('ended');
       setErrorMessage(data.message || 'Room not found.');
     };
 
     const onChatMessage = (message: ChatMessage) => {
-      setChatMessages((prev) => [...prev, message]);
+      setChatMessages((prev) => [...prev, decodeChatMessage(message)].slice(-MAX_CHAT_MESSAGES));
     };
 
     const onChatHistory = (history: ChatMessage[]) => {
-      setChatMessages(history);
+      setChatMessages(history.map(decodeChatMessage).slice(-MAX_CHAT_MESSAGES));
     };
 
     const onSubtitleState = (data: { filename: string; vttContent: string }) => {
@@ -479,9 +545,9 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
       socket.off(SOCKET_EVENTS.MEDIA_FAILED, onMediaFailed);
       socket.off(SOCKET_EVENTS.ERROR, onError);
     };
-  }, [roomCode, displayName, sessionId, applyPlaybackToVideo]);
+  }, [roomCode, displayName, sessionId, myParticipantId, applyPlaybackToVideo]);
 
-  // Periodic Drift Correction Loop (Runs every 500ms)
+  // Periodic Drift Correction Loop (Runs every 250ms)
   useEffect(() => {
     const interval = setInterval(() => {
       const video = videoRef.current;
@@ -490,6 +556,11 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
       setRtt(socketService.getRTT());
 
       if (!video || !currentPB.isPlaying || isSeekingLocallyRef.current || video.paused) {
+        return;
+      }
+      // While buffering or mid-seek, currentTime is frozen; correcting now would trigger
+      // a seek -> rebuffer -> seek loop on slow connections.
+      if (video.seeking || video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
         return;
       }
 
@@ -605,7 +676,7 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
       : Math.max(0, newPosition);
 
     if (process.env.NODE_ENV !== 'production') {
-      console.log('LOCAL_SEEK:', {
+      if (import.meta.env.DEV) console.debug('LOCAL_SEEK:', {
         from: video ? video.currentTime : playback.position,
         to: targetPos,
       });
@@ -709,8 +780,6 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
     setNeedsUserGesture(false);
     const video = videoRef.current;
     if (video) {
-      video.muted = false;
-      video.volume = 0.8;
       applyPlaybackToVideo(latestPlaybackRef.current);
     }
   }, [applyPlaybackToVideo]);
@@ -743,6 +812,7 @@ export function useSyncWatch({ roomCode, displayName, sessionId }: UseSyncWatchP
   }, []);
 
   return {
+    myParticipantId,
     videoRef,
     room,
     playback,

@@ -13,6 +13,3 @@ export function generateSessionId(): string {
   return 'cineva_sess_' + generateToken();
 }
 
-export function generateId(prefix: string = 'sw'): string {
-  return `${prefix}_${generateToken()}`;
-}

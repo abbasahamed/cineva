@@ -13,10 +13,9 @@ import {
   EmptyState,
   CodeInput,
   Dropzone,
-  PillLink,
 } from '../components/ui';
 import { GlassSurface } from '../components/GlassSurface';
-import { Film, Play, Volume2, Shield, AlertTriangle } from 'lucide-react';
+import { Film, Play, Volume2 } from 'lucide-react';
 
 export const DesignSystemPage: React.FC = () => {
   const [activeBg, setActiveBg] = useState<'ambient' | 'bright' | 'dark'>('ambient');

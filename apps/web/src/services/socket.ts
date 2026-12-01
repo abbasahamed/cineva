@@ -1,13 +1,8 @@
 import { io, Socket } from 'socket.io-client';
 import {
   SOCKET_EVENTS,
-  PlaybackState,
-  RoomStateSnapshot,
-  ParticipantInfo,
-  ChatMessage,
   ClockSyncPong,
   calculateServerOffset,
-  RoomInfo,
 } from '@cineva/shared';
 
 export class SocketService {
@@ -146,6 +141,7 @@ export class SocketService {
 
   // WebRTC Video Calling Signaling Emitters
   public emitVideoJoin() {
+    if (import.meta.env.DEV) console.debug('[WebRTC DIAG] VIDEO_JOIN sent', { connected: this.socket?.connected ?? false });
     this.socket?.emit(SOCKET_EVENTS.VIDEO_JOIN);
   }
 
@@ -166,6 +162,7 @@ export class SocketService {
   }
 
   public emitVideoStateUpdate(payload: { isMuted?: boolean; isCameraOff?: boolean }) {
+    if (import.meta.env.DEV) console.debug('[WebRTC DIAG] VIDEO_STATE_UPDATE sent', { connected: this.socket?.connected ?? false, ...payload });
     this.socket?.emit(SOCKET_EVENTS.VIDEO_STATE_UPDATE, payload);
   }
 

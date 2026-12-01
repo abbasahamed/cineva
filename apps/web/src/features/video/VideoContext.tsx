@@ -42,7 +42,6 @@ interface VideoProviderProps {
 }
 
 export const VideoProvider: React.FC<VideoProviderProps> = ({
-  roomCode,
   currentParticipantId,
   currentDisplayName,
   children,
@@ -59,7 +58,6 @@ export const VideoProvider: React.FC<VideoProviderProps> = ({
 
   // Track if user explicitly muted to avoid auto-unmuting
   const hasUserMutedExplicitlyRef = useRef<boolean>(false);
-  const hasAttemptedAutoMicRef = useRef<boolean>(false);
 
   // Map of participantId -> VideoPeerDisplayState (including active streams and debug info)
   const [remotePeers, setRemotePeers] = useState<Map<string, VideoPeerDisplayState>>(new Map());
@@ -78,7 +76,7 @@ export const VideoProvider: React.FC<VideoProviderProps> = ({
     const mgr = new VideoCallManager(
       {
         onRemoteStream: (participantId, stream) => {
-          console.log('[VideoContext DIAG] onRemoteStream received', {
+          if (import.meta.env.DEV) console.debug('[VideoContext DIAG] onRemoteStream received', {
             participantId,
             streamId: stream.id,
             videoTracks: stream.getVideoTracks().length,
@@ -109,7 +107,7 @@ export const VideoProvider: React.FC<VideoProviderProps> = ({
           });
         },
         onConnectionStateChange: (participantId, connectionState) => {
-          console.log('[VideoContext DIAG] onConnectionStateChange', {
+          if (import.meta.env.DEV) console.debug('[VideoContext DIAG] onConnectionStateChange', {
             participantId,
             connectionState,
           });
@@ -273,7 +271,7 @@ export const VideoProvider: React.FC<VideoProviderProps> = ({
 
     // 1. Initial participants who are in the call
     const handleParticipants = async (data: { participants: VideoParticipant[] }) => {
-      console.log('[VideoContext DIAG] handleParticipants received', {
+      if (import.meta.env.DEV) console.debug('[VideoContext DIAG] handleParticipants received', {
         count: data.participants.length,
         participants: data.participants.map((p) => ({ id: p.participantId, isCameraOff: p.isCameraOff })),
       });
@@ -309,6 +307,7 @@ export const VideoProvider: React.FC<VideoProviderProps> = ({
     // 2. A remote peer joined the call
     const handlePeerJoined = async (data: { participant: VideoParticipant }) => {
       if (data.participant.participantId === currentParticipantId) return;
+      if (import.meta.env.DEV) console.debug('[WebRTC DIAG] VIDEO_PEER_JOINED received', { participantId: data.participant.participantId, isMuted: data.participant.isMuted, isCameraOff: data.participant.isCameraOff });
 
       setRemotePeers((prev) => {
         const next = new Map(prev);
@@ -341,6 +340,7 @@ export const VideoProvider: React.FC<VideoProviderProps> = ({
 
     // 4. Remote peer updated camera / mic state
     const handlePeerState = (data: RelayedVideoStatePayload) => {
+      if (import.meta.env.DEV) console.debug('[WebRTC DIAG] VIDEO_PEER_STATE received', data);
       setRemotePeers((prev) => {
         const existing = prev.get(data.participantId);
         if (!existing) return prev;

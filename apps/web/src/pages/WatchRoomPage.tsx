@@ -16,7 +16,7 @@ import {
 } from "../features/video/index.js";
 import {
   getRoomInviteUrl,
-  shareOnWhatsApp,
+  shareRoomInviteOnWhatsApp,
   copyToClipboard,
   isPrivateAddress,
 } from "../utils/inviteUtils.js";
@@ -34,7 +34,6 @@ import {
   SubtitleSettings,
   loadSubtitleSettings,
   saveSubtitleSettings,
-  clampSize,
   convertSrtToVtt,
   findActiveCueText,
 } from "../utils/subtitleUtils.js";
@@ -44,6 +43,7 @@ import { useRoomShortcuts } from "../hooks/useRoomShortcuts.js";
 import { ShortcutsModal } from "../components/ShortcutsModal.js";
 import { BottomSheet } from "../components/BottomSheet.js";
 import { SettingsModal } from "../components/SettingsModal.js";
+import { ShareModal } from "../components/ShareModal.js";
 import { useIdleControls } from "../hooks/useIdleControls.js";
 
 function formatMediaInfo(media: { title: string; size?: number | string } | null | undefined) {
@@ -151,7 +151,6 @@ interface CallTilesProps {
 
 const CallTiles: React.FC<CallTilesProps> = ({
   participants,
-  sessionId,
   currentParticipantId,
   currentDisplayName,
   displayName,
@@ -192,7 +191,7 @@ const CallTiles: React.FC<CallTilesProps> = ({
 
       {/* Remote participant tiles */}
       {participants
-        .filter((p) => p.sessionId !== sessionId)
+        .filter((p) => p.id !== currentParticipantId)
         .map((p) => {
           const peer = allPeers.find((cp) => cp.participantId === p.id);
           const isPeerCameraOff = peer ? peer.isCameraOff : true;
@@ -365,7 +364,7 @@ const ChatPane: React.FC<ChatPaneProps> = ({
                 </div>
               );
             }
-            const myParticipant = participants.find((p) => p.sessionId === sessionId);
+            const myParticipant = participants.find((p) => p.id === currentParticipantId);
             const isMe =
               msg.participantId === myParticipant?.id ||
               msg.participantId === currentParticipantId ||
@@ -418,7 +417,7 @@ const ChatPane: React.FC<ChatPaneProps> = ({
 
 interface PeoplePaneProps {
   participants: any[];
-  sessionId: string;
+  currentParticipantId: string;
   isHost: boolean;
   participantVolumes: Map<string, number>;
   participantMutedLocally: Map<string, boolean>;
@@ -431,7 +430,7 @@ interface PeoplePaneProps {
 
 const PeoplePane: React.FC<PeoplePaneProps> = ({
   participants,
-  sessionId,
+  currentParticipantId,
   isHost,
   participantVolumes,
   participantMutedLocally,
@@ -449,7 +448,7 @@ const PeoplePane: React.FC<PeoplePaneProps> = ({
       aria-labelledby={isMobile ? "m-tab-people" : undefined}
     >
       {participants.map((p) => {
-        const isMe = p.sessionId === sessionId;
+          const isMe = p.id === currentParticipantId;
         const initial = (p.displayName || "A").charAt(0).toUpperCase();
         const userVol = participantVolumes.get(p.id) ?? 100;
         const isLocMuted = participantMutedLocally.get(p.id) ?? false;
@@ -575,14 +574,15 @@ const WatchRoomInner: React.FC<WatchRoomInnerProps> = ({ roomCode, displayName, 
     handleMediaRetry,
     handleUserGestureStart,
     handleUploadSubtitle,
+    myParticipantId,
   } = useSyncWatch({ roomCode, displayName, sessionId });
 
-  const currentParticipant = participants.find((p) => p.sessionId === sessionId);
+  const currentParticipant = participants.find((p) => p.id === myParticipantId);
 
-  // If room is cancelled/ended or disconnected with error, ensure local uploaded files are deleted
+  // If room is genuinely ended or cancelled, ensure local uploaded files are deleted
   const cleanupTriggeredRef = useRef(false);
   useEffect(() => {
-    if (connectionStatus === "ended" || (connectionStatus === "error" && errorMessage)) {
+    if (connectionStatus === "ended") {
       if (isHost && !cleanupTriggeredRef.current) {
         cleanupTriggeredRef.current = true;
         const targetId = room?.id || roomCode;
@@ -592,7 +592,7 @@ const WatchRoomInner: React.FC<WatchRoomInnerProps> = ({ roomCode, displayName, 
         }
       }
     }
-  }, [connectionStatus, errorMessage, isHost, room?.id, roomCode, sessionId]);
+  }, [connectionStatus, isHost, room?.id, roomCode, sessionId]);
 
   useEffect(() => {
     if (connectionStatus === "ended") {
@@ -603,7 +603,7 @@ const WatchRoomInner: React.FC<WatchRoomInnerProps> = ({ roomCode, displayName, 
     }
   }, [connectionStatus, errorMessage, showGlobalToast]);
 
-  if (connectionStatus === "ended" || (connectionStatus === "error" && errorMessage)) {
+  if (connectionStatus === "ended") {
     return (
       <div className="min-h-screen bg-[#06080d] flex flex-col items-center justify-center p-6 text-center relative overflow-hidden select-none">
         {/* Cinematic ambient background glow for glassmorphism */}
@@ -715,7 +715,6 @@ interface WatchRoomContentProps {
   handleUploadSubtitle: (track: any) => void;
 }
 
-const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 const ZOOMS = ["Fit", "Fill 21:9", "Stretch"];
 const EMOJIS = ["❤️", "😂", "😮", "👏", "🔥"];
 
@@ -729,11 +728,9 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
   applyPlaybackToVideo,
   participants,
   chatMessages,
-  subtitleState,
   isHost,
   canControl,
   connectionStatus,
-  needsUserGesture,
   rtt,
   handlePlay,
   handlePause,
@@ -745,17 +742,15 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
   handleEndRoom,
   handleLeaveRoom,
   handleMediaRetry,
-  handleUserGestureStart,
   handleUploadSubtitle,
 }) => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { showToast: showGlobalToast } = useToast();
 
-  const { isCameraOn, isMuted, isConnecting, permissionError, toggleCamera, toggleMute, dismissError } = useVideoControls();
+  const { isCameraOn, isMuted, isConnecting, permissionError, toggleCamera, toggleMute } = useVideoControls();
   const {
     allPeers,
-    cameraPeers,
     currentParticipantId,
     currentDisplayName,
     participantVolumes,
@@ -790,7 +785,8 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [chatInput, setChatInput] = useState("");
   const [floatingReactions, setFloatingReactions] = useState<FloatingEmoji[]>([]);
-  const [inviteUrl, setInviteUrl] = useState("");
+  // Last known public invite URL; a change means the tunnel rotated.
+  const lastInviteUrlRef = useRef("");
   const [lanInviteUrl, setLanInviteUrl] = useState("");
   const [tunnelRotated, setTunnelRotated] = useState(false);
 
@@ -800,17 +796,7 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
   const [activeMenu, setActiveMenu] = useState<"audio" | "subs" | "sub-settings" | "zoom" | "react" | null>(null);
   const [menuLeft, setMenuLeft] = useState<number>(0);
   const [menuMaxHeight, setMenuMaxHeight] = useState<number>(360);
-  const [speed, setSpeed] = useState<number>(1);
   const [zoom, setZoom] = useState<number>(0);
-
-  // Quality & buffering state
-  const [availableLevels, setAvailableLevels] = useState<Array<{ id: number; height: number; width: number; bitrate: number; label: string }>>([]);
-  const [currentLevelIdx, setCurrentLevelIdx] = useState<number>(-1);
-  const [effectiveQuality, setEffectiveQuality] = useState<{ resolution: string; bitrate: string; mode: string }>({
-    resolution: "1080p",
-    bitrate: "2.8 Mbps",
-    mode: "Direct play",
-  });
 
   // Subtitle settings, custom layer, and control bar height observer
   const [subSettings, setSubSettings] = useState<SubtitleSettings>(() => loadSubtitleSettings());
@@ -956,11 +942,14 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
         capLevelToPlayerSize: false,
         startLevel: -1,
         abrEwmaDefaultEstimate: 10000000,
-        maxBufferLength: 60,
-        maxMaxBufferLength: 120,
-        backBufferLength: 30,
-        maxBufferHole: 0.5,
-        fragLoadingTimeOut: 20000,
+        maxBufferLength: 30,
+        maxMaxBufferLength: 60,
+        backBufferLength: 15,
+        maxBufferHole: 0.2,
+        maxFragLookUpTolerance: 0.25,
+        nudgeOffset: 0.05,
+        nudgeMaxRetry: 3,
+        fragLoadingTimeOut: 15000,
         fragLoadingMaxRetry: 4,
       });
       (hls as any).subtitleDisplay = false;
@@ -985,14 +974,11 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
             label,
           };
         });
-        setAvailableLevels(levels);
-
         const savedPref = localStorage.getItem("cineva_quality_preference");
         if (savedPref && savedPref !== "auto") {
           const matched = levels.find((l) => l.label.toLowerCase() === savedPref.toLowerCase());
           if (matched) {
             hls.currentLevel = matched.id;
-            setCurrentLevelIdx(matched.id);
           }
         }
       };
@@ -1006,22 +992,6 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
 
       hls.on(Hls.Events.LEVELS_UPDATED, () => {
         updateQualityLevels();
-      });
-
-      hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
-        const activeLevel = hls.levels[data.level];
-        if (activeLevel) {
-          const resLabel = ((activeLevel.height && activeLevel.height >= 1000) || (activeLevel.width && activeLevel.width >= 1900))
-            ? "1080p"
-            : `${activeLevel.height}p`;
-          const mbps = activeLevel.bitrate ? `${(activeLevel.bitrate / 1000000).toFixed(1)} Mbps` : "2.8 Mbps";
-          const isDirect = !manifest?.videoStream || (manifest.videoStream.codecName === "h264" && (activeLevel.height || 0) >= 720);
-          setEffectiveQuality({
-            resolution: resLabel,
-            bitrate: mbps,
-            mode: isDirect ? "Direct play" : "Converted",
-          });
-        }
       });
 
       hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_event, data) => {
@@ -1068,6 +1038,8 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
       // Native Safari HLS or Progressive MP4 fallback
       if (el.src !== mediaUrl && !el.src.endsWith(mediaUrl)) {
         el.src = mediaUrl;
+        el.volume = volume / 100;
+        el.muted = isVideoMuted;
         el.load();
       }
     }
@@ -1079,7 +1051,7 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
         delete (window as any).__hlsInstance;
       }
     };
-  }, [mediaUrl, isHls, videoRef]);
+  }, [mediaUrl, isHls, videoRef, volume, isVideoMuted]);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -1089,9 +1061,6 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
       setRealVideoPaused(false);
       if (el) {
         el.volume = volume / 100;
-        if (!isVideoMuted && el.muted) {
-          el.muted = false;
-        }
       }
     };
     const onPause = () => setRealVideoPaused(true);
@@ -1104,9 +1073,6 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
       setRealVideoPaused(false);
       if (el) {
         el.volume = volume / 100;
-        if (!isVideoMuted && el.muted) {
-          el.muted = false;
-        }
       }
     };
     const onCanPlay = () => {
@@ -1128,13 +1094,6 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
         setVideoDuration(el.duration);
       }
       setVideoError(null);
-      if (el.videoWidth && el.videoHeight) {
-        const resLabel = el.videoHeight >= 1000 || el.videoWidth >= 1900 ? "1080p" : `${el.videoHeight}p`;
-        setEffectiveQuality((prev) => ({
-          ...prev,
-          resolution: resLabel,
-        }));
-      }
       // Re-apply authoritative playback state as soon as media metadata is loaded
       if (playback) {
         applyPlaybackToVideo(playback);
@@ -1221,12 +1180,10 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
       try {
         const url = await getRoomInviteUrl(roomCode, { forceRefresh: true });
         if (active && url && !isPrivateAddress(url)) {
-          setInviteUrl((prev) => {
-            if (prev && prev !== url) {
-              setTunnelRotated(true);
-            }
-            return url;
-          });
+          if (lastInviteUrlRef.current && lastInviteUrlRef.current !== url) {
+            setTunnelRotated(true);
+          }
+          lastInviteUrlRef.current = url;
         }
       } catch (err: any) {
         console.debug("Public invite URL not yet discovered:", err?.message);
@@ -1252,11 +1209,11 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
   const handleTrySample = useCallback(async () => {
     if (!roomCode) return;
     try {
-      await attachSampleMedia(roomCode);
+      await attachSampleMedia(roomCode, sessionId);
     } catch (err: any) {
       console.debug("Failed to attach sample media:", err);
     }
-  }, [roomCode]);
+  }, [roomCode, sessionId]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -1265,17 +1222,6 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
       setToastMessage(null);
     }, 2200);
   }, []);
-
-  const handleSelectQuality = useCallback((levelIdx: number) => {
-    setCurrentLevelIdx(levelIdx);
-    if (hlsRef.current) {
-      hlsRef.current.currentLevel = levelIdx;
-    }
-    const label = levelIdx === -1 ? "auto" : availableLevels.find((l) => l.id === levelIdx)?.label || "auto";
-    localStorage.setItem("cineva_quality_preference", label);
-    showToast(`Quality: ${levelIdx === -1 ? `Auto (${effectiveQuality.resolution})` : label}`);
-    setActiveMenu(null);
-  }, [availableLevels, effectiveQuality.resolution, showToast]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -1289,9 +1235,6 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
     const unlockAudio = () => {
       const el = videoRef.current;
       if (el) {
-        if (!isVideoMuted && el.muted) {
-          el.muted = false;
-        }
         el.volume = volume / 100;
       }
     };
@@ -1519,7 +1462,7 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
   const totalDuration = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 0;
   const scrubPercent = totalDuration > 0 && Number.isFinite(curTime) ? Math.min(100, Math.max(0, (curTime / totalDuration) * 100)) : 0;
 
-  const { isIdle, controlsVisible, wakeControls, registerInteractiveRegion } = useIdleControls({
+  const { isIdle, wakeControls } = useIdleControls({
     stageRef,
     ctlRef,
     isPlaying: isActuallyPlaying,
@@ -1667,12 +1610,10 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
 
   const handleCopyInvite = async () => {
     try {
-      const url = await getRoomInviteUrl(roomCode, {
-        forceRefresh: !inviteUrl || isPrivateAddress(inviteUrl),
-      });
+      const url = await getRoomInviteUrl(roomCode, { forceRefresh: true });
       const ok = await copyToClipboard(url);
       if (ok) {
-        setInviteUrl(url);
+        lastInviteUrlRef.current = url;
         setIsInviteOpen(false);
         showToast("Invite link copied to clipboard");
       } else {
@@ -1685,17 +1626,14 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
 
   const handleShareWhatsApp = async () => {
     try {
-      const url = await getRoomInviteUrl(roomCode, {
-        forceRefresh: !inviteUrl || isPrivateAddress(inviteUrl),
-      });
-      setInviteUrl(url);
-      const win = shareOnWhatsApp(url);
-      if (!win) {
+      const url = await shareRoomInviteOnWhatsApp(roomCode);
+      if (!url) {
         showToast("Popup blocked: please allow popups to open WhatsApp.");
-      } else {
-        setIsInviteOpen(false);
-        showToast("Opening WhatsApp...");
+        return;
       }
+      lastInviteUrlRef.current = url;
+      setIsInviteOpen(false);
+      showToast("Opening WhatsApp...");
     } catch (err: any) {
       showToast(err.message || "Public invite link unavailable: active public tunnel or deployed domain required.");
     }
@@ -1934,7 +1872,6 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
     e.target.value = "";
   };
 
-  const activeCamerasCount = (isCameraOn ? 1 : 0) + cameraPeers.length;
 
   return (
     <div className="room-shell">
@@ -2529,10 +2466,14 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
               {/* Top Video Overlay Bar */}
               <div className="ovl" id="ovl" data-controls="true">
                 <span className="pill gl">
-                  <span className={`dot ${rtt > 80 ? "warn" : ""}`} id="dt"></span>
+                  <span className={`dot ${connectionStatus === "reconnecting" || rtt > 80 ? "warn" : ""}`} id="dt"></span>
                   <span id="pt">{mediaInfo.displayTitle}</span>
                   <span style={{ color: "var(--t3)" }} id="ss">
-                    {Math.round(rtt) <= 15 ? "In sync" : `${Math.round(rtt)} ms sync`}
+                    {connectionStatus === "reconnecting"
+                      ? "Reconnecting…"
+                      : Math.round(rtt) <= 15
+                      ? "In sync"
+                      : `${Math.round(rtt)} ms sync`}
                   </span>
                 </span>
                 {isHost && (
@@ -3132,7 +3073,7 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
               {mobileTab === "participants" && (
                 <PeoplePane
                   participants={participants}
-                  sessionId={sessionId}
+                  currentParticipantId={currentParticipantId}
                   isHost={isHost}
                   participantVolumes={participantVolumes}
                   participantMutedLocally={participantMutedLocally}
@@ -3191,7 +3132,7 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
             ) : (
               <PeoplePane
                 participants={participants}
-                sessionId={sessionId}
+                currentParticipantId={currentParticipantId}
                 isHost={isHost}
                 participantVolumes={participantVolumes}
                 participantMutedLocally={participantMutedLocally}
@@ -3277,6 +3218,14 @@ const WatchRoomContent: React.FC<WatchRoomContentProps> = ({
         onToggleCamera={toggleCamera}
         onToggleMute={toggleMute}
         getStream={getStream}
+      />
+
+      {/* Unified Share & Invite Modal */}
+      <ShareModal
+        isOpen={isInviteOpen}
+        roomCode={roomCode}
+        roomName={room?.media?.title || mediaInfo?.displayTitle || "Watch Party"}
+        onClose={() => setIsInviteOpen(false)}
       />
 
       {/* Keyboard Shortcuts Cheat Sheet */}

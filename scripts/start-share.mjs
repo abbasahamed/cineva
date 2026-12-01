@@ -8,6 +8,7 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { advanceTunnelReadiness, getVerifiedTunnelUrl } from './tunnel-readiness.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -58,10 +59,16 @@ async function main() {
       const dns = await import('node:dns/promises');
       await dns.lookup('api.trycloudflare.com');
     } catch {
-      try {
-        console.log('\u26a1 Resolving router DNS block: setting Wi-Fi DNS to 1.1.1.1 / 8.8.8.8...');
-        execFileSync('networksetup', ['-setdnsservers', 'Wi-Fi', '1.1.1.1', '8.8.8.8'], { stdio: 'ignore' });
-      } catch {}
+      // Changing system DNS is persistent and machine-wide, so only do it when asked to.
+      if (process.env.CINEVA_FIX_DNS === '1') {
+        try {
+          console.log('\u26a1 CINEVA_FIX_DNS=1: setting Wi-Fi DNS to 1.1.1.1 / 8.8.8.8...');
+          execFileSync('networksetup', ['-setdnsservers', 'Wi-Fi', '1.1.1.1', '8.8.8.8'], { stdio: 'ignore' });
+        } catch {}
+      } else {
+        console.log('\u26a0\ufe0f  Your DNS cannot resolve api.trycloudflare.com. The tunnel may fall back to SSH.');
+        console.log('   To switch Wi-Fi DNS to 1.1.1.1/8.8.8.8 automatically, re-run with CINEVA_FIX_DNS=1.\n');
+      }
     }
   }
 
@@ -74,7 +81,15 @@ async function main() {
   //    and `caffeinate -dims` (tied to its own lifetime).
   const server = spawn('node', ['dist/index.js'], {
     cwd: path.join(ROOT, 'apps', 'server'),
-    env: { ...process.env, ENABLE_TUNNEL: 'true', KEEP_AWAKE: 'true' },
+    env: {
+      ...process.env,
+      NODE_ENV: 'production',
+      ENABLE_TUNNEL: 'true',
+      KEEP_AWAKE: 'true',
+      // Local cloudflared reaches the server over loopback; trust its CF-Connecting-IP so
+      // rate limits apply per guest instead of one shared bucket for every tunnel visitor.
+      TRUSTED_PROXY_IPS: process.env.TRUSTED_PROXY_IPS ?? '127.0.0.1,::1,::ffff:127.0.0.1',
+    },
     stdio: 'inherit',
   });
 
@@ -91,6 +106,8 @@ async function main() {
   const port = process.env.PORT || '4000';
   const base = `http://localhost:${port}`;
   let publicUrl = null;
+  let previousVerifiedUrl = null;
+  let verificationConfirmations = 0;
   let lastTunnelError = null;
   process.stdout.write('⏳ Waiting for public HTTPS tunnel to establish...');
   for (let i = 0; i < 60; i += 1) {
@@ -99,8 +116,11 @@ async function main() {
     try {
       const res = await fetch(`${base}/api/system/public-url`);
       const data = await res.json();
-      if (data && data.publicUrl) {
-        publicUrl = data.publicUrl;
+      const readiness = advanceTunnelReadiness(previousVerifiedUrl, verificationConfirmations, data);
+      previousVerifiedUrl = readiness.previousUrl;
+      verificationConfirmations = readiness.confirmations;
+      if (readiness.readyUrl) {
+        publicUrl = readiness.readyUrl;
         break;
       }
       if (data && data.tunnelError) {
@@ -112,9 +132,25 @@ async function main() {
   }
   console.log('\n');
 
+  // Do not print a URL that was replaced or disconnected after polling completed.
+  if (publicUrl) {
+    try {
+      const latest = await fetch(`${base}/api/system/public-url`).then((res) => res.json());
+      if (getVerifiedTunnelUrl(latest) !== publicUrl) {
+        publicUrl = null;
+        lastTunnelError = 'The public tunnel changed before startup verification completed.';
+      }
+    } catch {
+      publicUrl = null;
+      lastTunnelError = 'Could not confirm the public tunnel before announcing readiness.';
+    }
+  }
+
   const bar = '='.repeat(64);
   console.log(`\n${bar}`);
-  console.log('  CINEVA \u2014 your private screening room is live');
+  console.log(publicUrl
+    ? '  CINEVA \u2014 your private screening room is live'
+    : '  CINEVA \u2014 local server is running');
   console.log(bar);
   if (publicUrl) {
     console.log(`  Public link:   ${publicUrl}`);
@@ -122,6 +158,7 @@ async function main() {
     console.log(`  Status:        READY \u2014 friends can join from any network`);
   } else {
     console.log(`  Local:         ${base}`);
+    console.log('  Status:        NOT PUBLIC — no verified tunnel is available');
     if (lastTunnelError) {
       console.log(`  \u26a0\ufe0f  Tunnel error: ${lastTunnelError}`);
     }

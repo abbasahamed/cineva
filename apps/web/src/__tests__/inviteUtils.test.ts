@@ -7,6 +7,7 @@ import {
   getRoomInviteUrlSync,
   getWhatsAppShareUrl,
   shareOnWhatsApp,
+  shareRoomInviteOnWhatsApp,
   copyToClipboard,
   _clearInviteCacheForTesting,
 } from '../utils/inviteUtils.js';
@@ -124,6 +125,32 @@ describe('inviteUtils unit & regression tests', () => {
       expect(url).toBe('https://active-tunnel.trycloudflare.com/room/XYZ999');
     });
 
+    it('uses the same verified Pinggy endpoint for room and WhatsApp invitations', async () => {
+      vi.stubEnv('VITE_APP_URL', '');
+      vi.spyOn(api, 'getPublicUrl').mockResolvedValue('https://current-fallback.run.pinggy-free.link');
+
+      const url = await getRoomInviteUrl('PING42', { forceRefresh: true });
+      expect(url).toBe('https://current-fallback.run.pinggy-free.link/room/PING42');
+      expect(decodeURIComponent(getWhatsAppShareUrl(url))).toContain(url);
+    });
+
+    it('ignores a configured Quick Tunnel hostname and uses the current backend hostname', async () => {
+      vi.stubEnv('VITE_APP_URL', 'https://obsolete.trycloudflare.com');
+      vi.spyOn(api, 'getPublicUrl').mockResolvedValue('https://current.trycloudflare.com');
+
+      await expect(getRoomInviteUrl('ROT123')).resolves.toBe('https://current.trycloudflare.com/room/ROT123');
+    });
+
+    it('never falls back to an obsolete Quick Tunnel browser origin', async () => {
+      vi.stubEnv('VITE_APP_URL', '');
+      vi.stubEnv('VITE_PUBLIC_URL', '');
+      vi.spyOn(api, 'getPublicUrl').mockResolvedValue(null);
+      delete (window as any).location;
+      window.location = new URL('https://obsolete.trycloudflare.com/room/OLD123') as any;
+
+      await expect(getRoomInviteUrl('OLD123', { maxWaitMs: 0 })).rejects.toThrow(/No public invitation URL available/);
+    });
+
     it('Priority 3: Browser window.location.origin used when already running on a public production domain', async () => {
       vi.stubEnv('VITE_APP_URL', '');
       vi.spyOn(api, 'getPublicUrl').mockResolvedValue(null);
@@ -200,6 +227,22 @@ describe('inviteUtils unit & regression tests', () => {
         'noopener,noreferrer'
       );
     });
+
+    it('reserves a popup on the click stack and navigates it to the freshly resolved invite', async () => {
+      let resolveUrl!: (url: string) => void;
+      vi.spyOn(api, 'getPublicUrl').mockReturnValue(new Promise((resolve) => { resolveUrl = resolve; }));
+      const popup = { opener: window, location: { href: 'about:blank' }, close: vi.fn() } as any;
+      const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup);
+
+      const sharing = shareRoomInviteOnWhatsApp('FRESH1');
+      expect(openSpy).toHaveBeenCalledWith('about:blank', '_blank');
+      expect(popup.opener).toBeNull();
+      resolveUrl('https://current.trycloudflare.com');
+
+      await expect(sharing).resolves.toBe('https://current.trycloudflare.com/room/FRESH1');
+      expect(decodeURIComponent(popup.location.href)).toContain('https://current.trycloudflare.com/room/FRESH1');
+      expect(popup.close).not.toHaveBeenCalled();
+    });
   });
 
   describe('LAN and dynamic tunnel rotation options', () => {
@@ -226,6 +269,58 @@ describe('inviteUtils unit & regression tests', () => {
       const secondUrl = await getRoomInviteUrl('ROOM99', { forceRefresh: true });
       expect(secondUrl).toBe('https://new-tunnel.trycloudflare.com/room/ROOM99');
       expect(getPublicUrlSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('11. Refreshes the URL after tunnel reconnection when previously disconnected', async () => {
+      const getPublicUrlSpy = vi.spyOn(api, 'getPublicUrl')
+        .mockResolvedValueOnce(null) // Disconnected
+        .mockResolvedValueOnce('https://reconnected-tunnel.trycloudflare.com'); // Reconnected
+
+      await expect(getRoomInviteUrl('REC123', { maxWaitMs: 0, forceRefresh: true })).rejects.toThrow(
+        /No public invitation URL available/
+      );
+
+      const reconnectedUrl = await getRoomInviteUrl('REC123', { maxWaitMs: 0, forceRefresh: true });
+      expect(reconnectedUrl).toBe('https://reconnected-tunnel.trycloudflare.com/room/REC123');
+    });
+
+    it('12. Never falls back to a stale window.location.origin if it is a trycloudflare.com domain', async () => {
+      // Mock window.location.origin to be an old trycloudflare domain
+      delete (window as any).location;
+      (window as any).location = { origin: 'https://skip-everything-opposition-frost.trycloudflare.com' };
+
+      vi.spyOn(api, 'getPublicUrl').mockResolvedValue(null);
+
+      // Must NOT use window.location.origin because it is a trycloudflare domain
+      await expect(getRoomInviteUrl('FAIL01', { maxWaitMs: 0, forceRefresh: true })).rejects.toThrow(
+        /No public invitation URL available/
+      );
+    });
+
+    it('13 & 14. Copy link & WhatsApp sharing use the current authoritative hostname', async () => {
+      vi.spyOn(api, 'getPublicUrl').mockResolvedValue('https://acceptance-withdrawal-acts-desktops.trycloudflare.com');
+
+      const currentInvite = await getRoomInviteUrl('FEK9GS', { forceRefresh: true });
+      expect(currentInvite).toBe('https://acceptance-withdrawal-acts-desktops.trycloudflare.com/room/FEK9GS');
+
+      const waUrl = getWhatsAppShareUrl(currentInvite);
+      expect(waUrl).toContain('acceptance-withdrawal-acts-desktops.trycloudflare.com');
+      expect(waUrl).not.toContain('skip-everything');
+      expect(waUrl).not.toContain('cingular-teaching');
+    });
+
+    it('15. A newly created room receives the current hostname, not a previous one', async () => {
+      vi.spyOn(api, 'getPublicUrl')
+        .mockResolvedValueOnce('https://old-hostname.trycloudflare.com')
+        .mockResolvedValueOnce('https://current-active-hostname.trycloudflare.com');
+
+      const room1Url = await getRoomInviteUrl('ROOM01', { forceRefresh: true });
+      expect(room1Url).toBe('https://old-hostname.trycloudflare.com/room/ROOM01');
+
+      // Newly created room with updated tunnel
+      const room2Url = await getRoomInviteUrl('NEWROOM99', { forceRefresh: true });
+      expect(room2Url).toBe('https://current-active-hostname.trycloudflare.com/room/NEWROOM99');
+      expect(room2Url).not.toContain('old-hostname');
     });
   });
 

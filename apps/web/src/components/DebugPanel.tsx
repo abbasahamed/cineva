@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Terminal, Activity, Zap, Play, Pause, RefreshCw, X, ChevronDown, ChevronUp } from 'lucide-react';
+import { Terminal, X, ChevronDown, ChevronUp } from 'lucide-react';
 import { PlaybackState } from '@cineva/shared';
 import { ConnectionStatus } from '../hooks/useSyncWatch.js';
 import { socketService } from '../services/socket.js';

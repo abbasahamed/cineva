@@ -1,111 +1,86 @@
 import http from 'http';
-import fs from 'fs';
-import path from 'path';
-import os from 'os';
+import https from 'https';
 import dns from 'dns';
-import { execSync, spawn } from 'child_process';
+import crypto from 'crypto';
+import { execSync, spawn, ChildProcess } from 'child_process';
 import { CONFIG } from '../config.js';
 import { logger } from '../utils/logger.js';
 
-const dnsPromises = dns.promises;
+export type TunnelStatus = 'disconnected' | 'starting' | 'connected' | 'error';
+
+function normalizeHttpsOrigin(raw: string): string | null {
+  try {
+    const value = raw.trim();
+    const parsed = new URL(value.includes('://') ? value : `https://${value}`);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.pathname !== '/' ||
+        parsed.search || parsed.hash || parsed.port || !parsed.hostname.includes('.') ||
+        /^(localhost|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|::1$)/i.test(parsed.hostname)) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function parseCloudflareQuickTunnelUrl(raw: string): string | null {
+  const origin = normalizeHttpsOrigin(raw);
+  if (!origin) return null;
+  const hostname = new URL(origin).hostname.toLowerCase();
+  return /^[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com$/.test(hostname) ? origin : null;
+}
+
+export function parsePinggyTunnelUrl(raw: string): string | null {
+  const origin = normalizeHttpsOrigin(raw);
+  if (!origin) return null;
+  const hostname = new URL(origin).hostname.toLowerCase();
+  return /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.(?:free\.pinggy\.net|run\.pinggy-free\.link|pinggy\.link)$/.test(hostname)
+    ? origin
+    : null;
+}
 
 class TunnelService {
   private activeTunnelUrl: string | null = null;
+  private candidateTunnelUrl: string | null = null;
+  private candidateProbeFailures = 0;
+  private verificationVersion = 0;
+  private verificationAttempt = 0;
+  private tunnelStatus: TunnelStatus = 'disconnected';
+  private lastTunnelError: string | null = null;
+  private managedChild: ChildProcess | null = null;
+  private metricsOwner: ChildProcess | null = null;
+  private fallbackTunnelChild: ChildProcess | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private isChecking = false;
-  private cloudflaredChild: any = null;
-  private fallbackTunnelChild: any = null;
-  private lastTunnelError: string | null = null;
   private cloudflareBlocked = false;
-  private discoveryAttempts = new Map<string, number>();
+  private readonly metricsPort = 20241;
+  private exitHandlerRegistered = false;
+  private stopping = false;
+  private readonly probeToken = crypto.randomBytes(24).toString('hex');
 
   constructor() {
     const rawEnv = (process.env.CINEVA_PUBLIC_URL || process.env.CLOUDFLARE_TUNNEL_DOMAIN || '').trim().replace(/\/+$/, '');
-    if (rawEnv && !rawEnv.includes('localhost') && !rawEnv.includes('127.0.0.1')) {
-      this.activeTunnelUrl = rawEnv.startsWith('http') ? rawEnv : `https://${rawEnv}`;
-    }
+    if (rawEnv) this.setActiveTunnelUrl(rawEnv);
+    this.registerProcessExitHandlers();
+  }
+
+  private registerProcessExitHandlers(): void {
+    if (this.exitHandlerRegistered) return;
+    this.exitHandlerRegistered = true;
+
+    const cleanup = () => {
+      this.stop();
+    };
+
+    process.once('exit', cleanup);
+    process.once('SIGINT', cleanup);
+    process.once('SIGTERM', cleanup);
+  }
+
+  public getStatus(): TunnelStatus {
+    return this.tunnelStatus;
   }
 
   public getLastTunnelError(): string | null {
     return this.lastTunnelError;
-  }
-
-  /**
-   * Validates if a public hostname is syntactically valid, resolves via DNS,
-   * AND is actively reachable over HTTP/HTTPS (not an orphaned or dead tunnel).
-   */
-  public async isUrlLive(urlStr: string | null): Promise<boolean> {
-    if (!urlStr) return false;
-    if (process.env.NODE_ENV === 'test') return true;
-    try {
-      const parsed = new URL(urlStr);
-      if (!parsed.hostname || parsed.hostname.length <= 3) return false;
-      if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') return true;
-
-      // 1. Syntactic & DNS lookup check
-      const dnsOk = await new Promise<boolean>((resolve) => {
-        const timer = setTimeout(() => resolve(false), 2500);
-        dns.lookup(parsed.hostname, (err, address) => {
-          clearTimeout(timer);
-          if (err || !address) {
-            resolve(false);
-          } else {
-            resolve(true);
-          }
-        });
-      });
-
-      if (!dnsOk) return false;
-
-      // 2. Active HTTP connectivity check: Cloudflare quick tunnels return 530 if process exited
-      return await new Promise<boolean>((resolve) => {
-        const mod = parsed.protocol === 'http:' ? http : require('https');
-        const req = mod.get(
-          `${parsed.origin}/api/system/public-url`,
-          { timeout: 3000, headers: { 'User-Agent': 'Cineva-Tunnel-Check' } },
-          (res: any) => {
-            // 200 OK means server responded through the tunnel. 530 means tunnel process disconnected.
-            resolve(res.statusCode >= 200 && res.statusCode < 500);
-          }
-        );
-        req.on('error', () => resolve(false));
-        req.on('timeout', () => {
-          req.destroy();
-          resolve(false);
-        });
-      });
-    } catch {
-      return false;
-    }
-  }
-
-  /**
-   * Forcibly restarts cloudflared to obtain a fresh quick tunnel.
-   */
-  public restartCloudflared(localPort: number = CONFIG.PORT || 4000): void {
-    logger.warn('[TunnelService] Restarting tunnel process to obtain fresh live tunnel...');
-    if (this.cloudflaredChild) {
-      try {
-        this.cloudflaredChild.kill('SIGTERM');
-      } catch {}
-      this.cloudflaredChild = null;
-    } else {
-      try {
-        if (process.platform === 'win32') {
-          execSync('taskkill /F /IM cloudflared.exe /T 2>nul || exit 0', { encoding: 'utf8', timeout: 2000 });
-        } else {
-          execSync('pkill -9 -f cloudflared || true', { encoding: 'utf8', timeout: 2000 });
-        }
-      } catch {}
-    }
-    if (this.fallbackTunnelChild) {
-      try {
-        this.fallbackTunnelChild.kill('SIGTERM');
-      } catch {}
-      this.fallbackTunnelChild = null;
-    }
-    this.activeTunnelUrl = null;
-    this.ensureCloudflaredRunning(localPort);
   }
 
   public getActiveTunnelUrl(): string | null {
@@ -113,133 +88,211 @@ class TunnelService {
   }
 
   /**
-   * Set or update active public tunnel URL.
+   * Record a candidate; only verifyActiveTunnel may publish it.
    */
   public setActiveTunnelUrl(url: string | null): void {
-    if (!url) return;
-    const cleanUrl = url.trim().replace(/\/+$/, '');
-    if (
-      cleanUrl &&
-      !cleanUrl.includes('localhost') &&
-      !cleanUrl.includes('127.0.0.1') &&
-      !cleanUrl.includes('192.168.') &&
-      !cleanUrl.includes('10.')
-    ) {
-      const formatted = cleanUrl.startsWith('http') ? cleanUrl : `https://${cleanUrl}`;
-      if (this.activeTunnelUrl !== formatted) {
-        this.activeTunnelUrl = formatted;
-        logger.info('[TunnelService] Active public tunnel URL updated', { publicUrl: this.activeTunnelUrl });
-      }
+    this.setCandidateTunnelUrl(url);
+  }
+
+  private setCandidateTunnelUrl(url: string | null): boolean {
+    if (!url) {
+      this.verificationVersion++;
+      this.candidateTunnelUrl = null;
+      this.candidateProbeFailures = 0;
+      this.activeTunnelUrl = null;
+      this.tunnelStatus = 'disconnected';
+      return true;
     }
+    const formatted = this.validPublicUrl(url);
+    if (!formatted || formatted === this.candidateTunnelUrl) return false;
+    this.verificationVersion++;
+    this.candidateTunnelUrl = formatted;
+    this.candidateProbeFailures = 0;
+    this.activeTunnelUrl = null;
+    this.tunnelStatus = 'starting';
+    this.lastTunnelError = null;
+    return true;
+  }
+
+  private validPublicUrl(raw: string): string | null {
+    const origin = normalizeHttpsOrigin(raw);
+    if (!origin) return null;
+    const hostname = new URL(origin).hostname.toLowerCase();
+    if (hostname.endsWith('.trycloudflare.com')) return parseCloudflareQuickTunnelUrl(origin);
+    if (hostname.endsWith('.pinggy.net') || hostname.endsWith('.pinggy-free.link') || hostname.endsWith('.pinggy.link')) {
+      return parsePinggyTunnelUrl(origin);
+    }
+    return origin;
+  }
+
+  public getProbeResponse(probe: string | undefined): string | null {
+    if (!probe) return null;
+    const supplied = Buffer.from(probe);
+    const expected = Buffer.from(this.probeToken);
+    if (supplied.length !== expected.length) return null;
+    return crypto.timingSafeEqual(supplied, expected) ? this.probeToken : null;
   }
 
   /**
+   * DNS plus public HTTPS health check. A failed probe does not restart a child.
+   */
+  public async isUrlLive(urlStr: string | null): Promise<boolean> {
+    if (!urlStr) return false;
+    try {
+      const valid = this.validPublicUrl(urlStr);
+      if (!valid) return false;
+      const parsed = new URL(valid);
+      const dnsOk = await new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => resolve(false), 3000);
+        dns.lookup(parsed.hostname, (err, address) => {
+          clearTimeout(timer);
+          resolve(!err && Boolean(address));
+        });
+      });
+      if (!dnsOk) return false;
+      return await new Promise<boolean>((resolve) => {
+        const req = https.get(`${valid}/api/system/tunnel-health`, {
+          timeout: 3000,
+          headers: { 'x-cineva-tunnel-probe': this.probeToken },
+        }, (res) => {
+          res.resume();
+          resolve(res.statusCode === 200 && res.headers['x-cineva-tunnel-instance'] === this.probeToken);
+        });
+        req.on('error', () => resolve(false));
+        req.on('timeout', () => { req.destroy(); resolve(false); });
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  public async verifyActiveTunnel(): Promise<boolean> {
+    const candidate = this.candidateTunnelUrl;
+    const version = this.verificationVersion;
+    if (!candidate) return false;
+    const wasConnected = this.activeTunnelUrl === candidate && this.tunnelStatus === 'connected';
+    const attempt = ++this.verificationAttempt;
+    const live = await this.isUrlLive(candidate);
+    if (version !== this.verificationVersion || attempt !== this.verificationAttempt ||
+        candidate !== this.candidateTunnelUrl || this.stopping) return false;
+    this.activeTunnelUrl = live ? candidate : null;
+    if (live) {
+      this.candidateProbeFailures = 0;
+      this.tunnelStatus = 'connected';
+      this.lastTunnelError = null;
+      if (!wasConnected) logger.info('[TunnelService] Public tunnel verified', { publicUrl: candidate });
+    } else {
+      this.candidateProbeFailures++;
+      this.tunnelStatus = this.candidateProbeFailures >= 3 ? 'error' : 'starting';
+      this.lastTunnelError = 'Public endpoint did not reach this CINEVA instance';
+    }
+    return live;
+  }
+
+  /**
+   * Forcibly restarts cloudflared to obtain a fresh quick tunnel.
+   */
+  public restartCloudflared(localPort: number = CONFIG.PORT || 4000): void {
+    logger.warn('[TunnelService] Restarting tunnel process to obtain fresh live tunnel...');
+    this.stopChildren();
+    this.setActiveTunnelUrl(null);
+    this.stopping = false;
+    this.tunnelStatus = 'starting';
+    this.ensureCloudflaredRunning(localPort);
+  }
+
+  private stopChildren(): void {
+    this.metricsOwner = null;
+    if (this.managedChild) {
+      try {
+        this.managedChild.kill('SIGTERM');
+      } catch { }
+      this.managedChild = null;
+    }
+    if (this.fallbackTunnelChild) {
+      try {
+        this.fallbackTunnelChild.kill('SIGTERM');
+      } catch { }
+      this.fallbackTunnelChild = null;
+    }
+  }
+
   /**
    * Attempt to discover Cloudflare quick-tunnel hostname by querying local cloudflared metrics / quicktunnel API.
+   * Strictly queries the single authoritative metricsPort (20241) tied to our managed tunnel.
    */
   public async discoverCloudflaredTunnel(): Promise<string | null> {
-    const candidatePorts = [20241, 20242, 20243, 20244, 20245, 60123];
+    if (!this.managedChild || this.metricsOwner !== this.managedChild || this.stopping ||
+        this.cloudflareBlocked || this.fallbackTunnelChild) return null;
+    const owner = this.managedChild;
+    try {
+      const tunnelUrl = await this.queryCloudflaredQuickTunnel(this.metricsPort);
+      if (tunnelUrl && this.managedChild === owner && this.metricsOwner === owner && !this.stopping &&
+          !this.cloudflareBlocked && !this.fallbackTunnelChild) {
+        this.setCandidateTunnelUrl(tunnelUrl);
+        return tunnelUrl;
+      }
+    } catch { }
 
-    for (const port of candidatePorts) {
-      try {
-        const tunnelUrl = await this.queryCloudflaredQuickTunnel(port);
-        if (tunnelUrl) {
-          const live = await this.isUrlLive(tunnelUrl);
-          if (live) {
-            this.discoveryAttempts.delete(tunnelUrl);
-            this.setActiveTunnelUrl(tunnelUrl);
-            return tunnelUrl;
-          } else {
-            const attempts = (this.discoveryAttempts.get(tunnelUrl) || 0) + 1;
-            this.discoveryAttempts.set(tunnelUrl, attempts);
-            if (attempts >= 4) {
-              logger.warn('[TunnelService] Stale cloudflared process detected (DNS resolution failed after multiple attempts). Restarting cloudflared...', { deadUrl: tunnelUrl });
-              this.discoveryAttempts.delete(tunnelUrl);
-              this.restartCloudflared(CONFIG.PORT || 4000);
-            } else {
-              logger.info('[TunnelService] Tunnel discovered; waiting for DNS propagation...', { tunnelUrl, attempt: attempts });
-            }
-            return null;
-          }
-        }
-      } catch {}
+    // Fallback: check /metrics if /quicktunnel was not JSON
+    try {
+      const metricsUrl = await this.queryCloudflaredMetrics(this.metricsPort);
+      if (metricsUrl && this.managedChild === owner && this.metricsOwner === owner && !this.stopping &&
+          !this.cloudflareBlocked && !this.fallbackTunnelChild) {
+        this.setCandidateTunnelUrl(metricsUrl);
+        return metricsUrl;
+      }
+    } catch { }
+
+    return this.candidateTunnelUrl;
+  }
+
+  public handleChildError(err: any, localPort: number = CONFIG.PORT || 4000, child?: ChildProcess): void {
+    if (this.stopping || (child && this.managedChild !== child)) return;
+    logger.warn('[TunnelService] cloudflared process error', { error: err?.message });
+    this.managedChild = null;
+    this.metricsOwner = null;
+    if (!this.fallbackTunnelChild) {
+      this.setActiveTunnelUrl(null);
+      this.tunnelStatus = 'error';
     }
+    this.lastTunnelError = err?.message || 'cloudflared error';
+    if (process.env.NODE_ENV !== 'test') {
+      this.cloudflareBlocked = true;
+      this.ensureSshTunnelRunning(localPort);
+    }
+  }
 
-    // Dynamic port discovery via process inspection on macOS/Linux
-    try {
-      if (process.platform === 'darwin' || process.platform === 'linux') {
-        const pidsRaw = execSync('pgrep -f cloudflared', { encoding: 'utf8', timeout: 1000 }).trim();
-        if (pidsRaw) {
-          const pids = pidsRaw.split('\n');
-          for (const pidStr of pids) {
-            const pid = parseInt(pidStr.trim(), 10);
-            if (isNaN(pid) || pid <= 0) continue;
-            try {
-              const lsofOut = execSync(`lsof -p ${pid} -i TCP -P -n`, { encoding: 'utf8', timeout: 1000 });
-              const matches = Array.from(lsofOut.matchAll(/127\.0\.0\.1:(\d+)\s+\(LISTEN\)/g));
-              for (const m of matches) {
-                const port = parseInt(m[1], 10);
-                if (port && !candidatePorts.includes(port)) {
-                  const tunnelUrl = await this.queryCloudflaredQuickTunnel(port);
-                  if (tunnelUrl) {
-                    const live = await this.isUrlLive(tunnelUrl);
-                    if (live) {
-                      this.setActiveTunnelUrl(tunnelUrl);
-                      return tunnelUrl;
-                    }
-                  }
-                }
-              }
-            } catch {}
-          }
-        }
-      }
-    } catch {}
-    // Also check runtime state file (~/.cineva/tunnel.json or scratch/tunnel.json)
-    try {
-      const statePaths = [
-        path.join(os.homedir(), '.cineva', 'tunnel.json'),
-        path.resolve(process.cwd(), 'scratch', 'tunnel.json'),
-        path.resolve(process.cwd(), 'tunnel.json'),
-      ];
-      for (const sp of statePaths) {
-        if (fs.existsSync(sp)) {
-          const raw = JSON.parse(fs.readFileSync(sp, 'utf8'));
-          if (raw?.publicUrl) {
-            const live = await this.isUrlLive(raw.publicUrl);
-            if (live) {
-              this.setActiveTunnelUrl(raw.publicUrl);
-              return this.activeTunnelUrl;
-            }
-          }
-        }
-      }
-    } catch {}
-
-    return this.activeTunnelUrl;
+  public handleChildExit(code: number | null, localPort: number = CONFIG.PORT || 4000, child?: ChildProcess): void {
+    if (this.stopping || (child && this.managedChild !== child)) return;
+    this.managedChild = null;
+    this.metricsOwner = null;
+    if (!this.fallbackTunnelChild) {
+      this.setActiveTunnelUrl(null);
+      this.tunnelStatus = code === 0 ? 'disconnected' : 'error';
+    }
+    if (code !== 0) {
+      this.lastTunnelError = `cloudflared exited with code ${code}`;
+    }
+    if (code !== 0 && !this.activeTunnelUrl && process.env.NODE_ENV !== 'test') {
+      logger.warn('[TunnelService] cloudflared exited non-zero. Activating SSH fallback tunnel...');
+      this.cloudflareBlocked = true;
+      this.ensureSshTunnelRunning(localPort);
+    }
   }
 
   /**
-   * Auto-spawn cloudflared quick tunnel if no cloudflared process is running and binary is available.
+   * Auto-spawn cloudflared quick tunnel if no managed tunnel process is running and binary is available.
    * If Cloudflare is blocked by ISP/firewall, automatically falls back to native SSH HTTPS tunneling.
    */
   public ensureCloudflaredRunning(localPort: number = CONFIG.PORT || 4000): void {
-    if (this.activeTunnelUrl) {
+    if (this.managedChild || this.stopping) {
       return;
     }
     if (this.cloudflareBlocked) {
       this.ensureSshTunnelRunning(localPort);
       return;
     }
-    if (this.cloudflaredChild && !this.cloudflaredChild.killed) {
-      return;
-    }
-    try {
-      if (process.platform !== 'win32') {
-        const pids = execSync('pgrep -f cloudflared', { encoding: 'utf8', timeout: 1000 }).trim();
-        if (pids) return; // Already running
-      }
-    } catch {}
 
     let whichBin = '';
     try {
@@ -253,66 +306,70 @@ class TunnelService {
     }
 
     try {
+      this.tunnelStatus = 'starting';
+      this.lastTunnelError = null;
       const token = (process.env.CLOUDFLARE_TUNNEL_TOKEN || '').trim();
-      const onChildError = (err: any) => {
-        logger.warn('[TunnelService] cloudflared process error', { error: err?.message });
-        if (this.cloudflaredChild === child) this.cloudflaredChild = null;
-        this.cloudflareBlocked = true;
-        this.ensureSshTunnelRunning(localPort);
-      };
-      const onChildExit = (code: number | null) => {
-        if (this.cloudflaredChild === child) this.cloudflaredChild = null;
-        if (this.activeTunnelUrl && this.activeTunnelUrl.includes('trycloudflare.com')) {
-          this.activeTunnelUrl = null;
-        }
-        if (code !== 0 && !this.activeTunnelUrl) {
-          logger.warn('[TunnelService] cloudflared exited non-zero. Activating SSH fallback tunnel...');
-          this.cloudflareBlocked = true;
-          this.ensureSshTunnelRunning(localPort);
-        }
-      };
 
-      let child: any;
+      let child: ChildProcess;
       if (token) {
         logger.info('[TunnelService] Auto-spawning Cloudflare Named Tunnel process with token...', { bin: whichBin });
-        child = spawn(whichBin, ['tunnel', 'run', '--token', token], {
-          stdio: ['ignore', 'pipe', 'pipe'],
+        // Pass the token via env so it does not show up in `ps` output.
+        child = spawn(whichBin, ['tunnel', 'run'], {
+          stdio: ['ignore', 'ignore', 'pipe'],
+          env: { ...process.env, TUNNEL_TOKEN: token },
         });
       } else {
-        logger.info('[TunnelService] Auto-spawning Cloudflare Quick Tunnel process...', { bin: whichBin, localPort });
-        child = spawn(whichBin, ['tunnel', '--url', `http://localhost:${localPort}`, '--metrics', '127.0.0.1:20241'], {
-          stdio: ['ignore', 'pipe', 'pipe'],
+        logger.info('[TunnelService] Auto-spawning Cloudflare Quick Tunnel process...', { bin: whichBin, localPort, metricsPort: this.metricsPort });
+        child = spawn(whichBin, ['tunnel', '--url', `http://localhost:${localPort}`, '--metrics', `127.0.0.1:${this.metricsPort}`], {
+          stdio: ['ignore', 'ignore', 'pipe'],
         });
       }
+
       child.stderr?.on('data', (d: Buffer) => {
         const text = d.toString();
-        this.lastTunnelError = text.trim();
+        if (/starting metrics server.*127\.0\.0\.1:20241/i.test(text) && this.managedChild === child) this.metricsOwner = child;
+        // Parse assigned quick-tunnel URL directly from stderr for fast discovery
+        const matches = text.match(/https:\/\/[a-z0-9.-]+\.trycloudflare\.com/gi) || [];
+        const tunnelUrl = matches.map(parseCloudflareQuickTunnelUrl).find(Boolean) || null;
+        if (tunnelUrl) {
+          if (this.managedChild === child && !this.stopping && !this.cloudflareBlocked && !this.fallbackTunnelChild) {
+            if (this.setCandidateTunnelUrl(tunnelUrl)) void this.verifyActiveTunnel();
+          }
+        }
+
         if (/connection reset by peer|failed to request quick Tunnel|blocked/i.test(text)) {
+          this.lastTunnelError = text.trim();
           logger.warn('[TunnelService] Cloudflare quick tunnel blocked by network/ISP. Activating SSH HTTPS tunnel fallback...');
           this.cloudflareBlocked = true;
-          try { child.kill('SIGTERM'); } catch {}
+          try { child.kill('SIGTERM'); } catch { }
           this.ensureSshTunnelRunning(localPort);
         }
       });
-      child.on('error', onChildError);
-      child.on('exit', onChildExit);
-      this.cloudflaredChild = child;
+
+      child.on('error', (err) => this.handleChildError(err, localPort, child));
+      child.on('exit', (code) => this.handleChildExit(code, localPort, child));
+      this.managedChild = child;
     } catch (err: any) {
       logger.warn('[TunnelService] Failed to auto-spawn cloudflared', { error: err?.message });
+      this.tunnelStatus = 'error';
+      this.lastTunnelError = err?.message || 'Failed to spawn cloudflared';
       this.ensureSshTunnelRunning(localPort);
     }
   }
 
   /**
    * SSH-HTTPS tunnel fallback via free.pinggy.io on port 443.
-   * Universal compatibility over port 443 — bypasses strict campus/ISP DPI firewalls.
    */
   public ensureSshTunnelRunning(localPort: number = CONFIG.PORT || 4000): void {
-    if (this.fallbackTunnelChild && !this.fallbackTunnelChild.killed) {
+    if (this.fallbackTunnelChild || this.stopping) {
       return;
     }
     logger.info('[TunnelService] Spawning SSH-HTTPS tunnel via free.pinggy.io on port 443...', { localPort });
     try {
+      // Moving to the fallback invalidates all Cloudflare candidates and in-flight probes.
+      this.cloudflareBlocked = true;
+      this.setCandidateTunnelUrl(null);
+      this.tunnelStatus = 'starting';
       const child = spawn('ssh', [
         '-o', 'StrictHostKeyChecking=no',
         '-o', 'ServerAliveInterval=30',
@@ -323,19 +380,20 @@ class TunnelService {
         'free.pinggy.io',
       ]);
 
-      // Pinggy free tunnels expire after 60 min. Proactively cycle at 55 min so guests never hit an unannounced dead tunnel.
       const refreshTimeout = setTimeout(() => {
         logger.info('[TunnelService] Proactively cycling SSH tunnel before 60m expiration...');
-        try { child.kill('SIGTERM'); } catch {}
+        try { child.kill('SIGTERM'); } catch { }
       }, 55 * 60 * 1000);
 
       child.stdout?.on('data', (d: Buffer) => {
         const text = d.toString();
         const matches = text.match(/https:\/\/[a-z0-9-]+\.(?:free\.pinggy\.net|run\.pinggy-free\.link|pinggy\.link)/gi);
         if (matches && matches.length > 0) {
-          // Prioritize run.pinggy-free.link to bypass regional ISP blocks on .net domains
-          const picked = matches.find((u) => u.includes('run.pinggy-free.link')) || matches.find((u) => u.includes('pinggy.link')) || matches[0];
-          this.setActiveTunnelUrl(picked);
+          const pickedRaw = matches.find((u) => u.includes('run.pinggy-free.link')) || matches.find((u) => u.includes('pinggy.link')) || matches[0];
+          const picked = parsePinggyTunnelUrl(pickedRaw);
+          if (this.fallbackTunnelChild === child && !this.stopping) {
+            if (picked && this.setCandidateTunnelUrl(picked)) void this.verifyActiveTunnel();
+          }
         }
       });
 
@@ -348,16 +406,12 @@ class TunnelService {
 
       const onTunnelLost = () => {
         clearTimeout(refreshTimeout);
-        if (this.fallbackTunnelChild === child) {
-          this.fallbackTunnelChild = null;
-        }
-        if (this.activeTunnelUrl && (this.activeTunnelUrl.includes('pinggy') || this.activeTunnelUrl.includes('localhost.run'))) {
-          logger.warn('[TunnelService] Fallback tunnel disconnected. Invalidating URL and reconnecting...', { deadUrl: this.activeTunnelUrl });
-          this.activeTunnelUrl = null;
-        }
-        if (this.cloudflareBlocked && !this.cloudflaredChild) {
+        if (this.fallbackTunnelChild !== child) return;
+        this.fallbackTunnelChild = null;
+        this.setActiveTunnelUrl(null);
+        if (!this.stopping && this.cloudflareBlocked && !this.managedChild) {
           setTimeout(() => {
-            this.ensureSshTunnelRunning(localPort);
+            if (!this.stopping) this.ensureSshTunnelRunning(localPort);
           }, 2000);
         }
       };
@@ -375,6 +429,8 @@ class TunnelService {
       this.fallbackTunnelChild = child;
     } catch (err: any) {
       logger.warn('[TunnelService] Failed to spawn fallback SSH tunnel', { error: err?.message });
+      this.tunnelStatus = 'error';
+      this.lastTunnelError = err?.message || 'Failed to spawn SSH fallback tunnel';
     }
   }
 
@@ -385,7 +441,7 @@ class TunnelService {
           hostname: '127.0.0.1',
           port,
           path: '/quicktunnel',
-          timeout: 400,
+          timeout: 800,
         },
         (res) => {
           let data = '';
@@ -394,15 +450,12 @@ class TunnelService {
             try {
               if (res.statusCode === 200 && data) {
                 const parsed = JSON.parse(data);
-                if (parsed?.hostname) {
-                  return resolve(`https://${parsed.hostname}`);
+                if (parsed?.hostname && typeof parsed.hostname === 'string' && parsed.hostname.trim().length > 0) {
+                  return resolve(parseCloudflareQuickTunnelUrl(`https://${parsed.hostname.trim()}`));
                 }
               }
-            } catch {}
-            // Fallback: check /metrics if /quicktunnel was not JSON
-            this.queryCloudflaredMetrics(port)
-              .then(resolve)
-              .catch(() => resolve(null));
+            } catch { }
+            resolve(null);
           });
         }
       );
@@ -422,7 +475,7 @@ class TunnelService {
           hostname: '127.0.0.1',
           port,
           path: '/metrics',
-          timeout: 400,
+          timeout: 800,
         },
         (res) => {
           let data = '';
@@ -431,9 +484,9 @@ class TunnelService {
             try {
               const match = data.match(/userHostname="(https?:\/\/[^"]+)"/);
               if (match && match[1]) {
-                return resolve(match[1]);
+                return resolve(parseCloudflareQuickTunnelUrl(match[1]));
               }
-            } catch {}
+            } catch { }
             resolve(null);
           });
         }
@@ -447,110 +500,49 @@ class TunnelService {
     });
   }
 
-  /**
-   * Resolves the authoritative public URL with strict priority:
-   * 1. Explicit CINEVA_PUBLIC_URL if configured
-   * 2. Active Cloudflare quick-tunnel / public URL discovered or observed
-   * 3. Incoming request Host if non-localhost
-   * 4. Fallback to CONFIG.PUBLIC_URL or localhost
-   */
-  public async getAuthoritativePublicUrl(req?: { get: (name: string) => string | undefined; secure?: boolean; headers?: Record<string, any> }): Promise<string> {
+  /** Resolve a share URL from verified tunnel state or an explicitly configured reverse proxy. */
+  public async getAuthoritativePublicUrl(): Promise<string | null> {
     // 1. Explicit CINEVA_PUBLIC_URL or CLOUDFLARE_TUNNEL_DOMAIN from env
     const envPublic = (process.env.CINEVA_PUBLIC_URL || process.env.CLOUDFLARE_TUNNEL_DOMAIN || '').trim().replace(/\/+$/, '');
-    if (
-      envPublic &&
-      !envPublic.includes('localhost') &&
-      !envPublic.includes('127.0.0.1') &&
-      !envPublic.includes('192.168.') &&
-      !envPublic.includes('10.')
-    ) {
-      return envPublic.startsWith('http') ? envPublic : `https://${envPublic}`;
+    // 2. Active discovered and verified tunnel URL
+    if (this.activeTunnelUrl && this.tunnelStatus === 'connected') {
+      return this.activeTunnelUrl;
     }
 
-    // 2. Incoming request if through public tunnel/domain
-    if (req) {
-      const host = req.get('host');
-      const proto = (req.headers && req.headers['x-forwarded-proto']) || (req.secure ? 'https' : 'http');
-      if (
-        host &&
-        !host.includes('localhost') &&
-        !host.includes('127.0.0.1') &&
-        !host.includes('192.168.') &&
-        !host.includes('10.')
-      ) {
-        const incomingUrl = `${proto}://${host}`;
-        this.setActiveTunnelUrl(incomingUrl);
-        return incomingUrl;
-      }
-    }
+    if (!CONFIG.ENABLE_TUNNEL) return this.validPublicUrl(envPublic || CONFIG.CLIENT_URL);
 
-    // 3. Active discovered tunnel URL
-    if (this.activeTunnelUrl) {
-      const isLive = await this.isUrlLive(this.activeTunnelUrl);
-      if (isLive) {
-        return this.activeTunnelUrl;
-      }
-      logger.warn('[TunnelService] Active public tunnel URL failed DNS lookup. Invalidating...', { deadUrl: this.activeTunnelUrl });
-      this.activeTunnelUrl = null;
-      this.restartCloudflared(CONFIG.PORT || 4000);
-    }
-
-    // Try quick discovery
-    const discovered = await this.discoverCloudflaredTunnel();
-    if (discovered) {
-      return discovered;
-    }
-
-    // 4. Fallback: local development origin
-    if (req) {
-      const host = req.get('host');
-      const proto = (req.headers && req.headers['x-forwarded-proto']) || (req.secure ? 'https' : 'http');
-      if (host) {
-        return `${proto}://${host}`;
-      }
-    }
-
-    return (CONFIG as any).PUBLIC_URL || CONFIG.CLIENT_URL || 'http://localhost:5173';
+    return null;
   }
 
   /**
-   * Start periodic background tunnel discovery.
+   * Start background tunnel discovery and health check.
    */
-  public startDiscovery(intervalMs = 4000): void {
-    this.ensureCloudflaredRunning(CONFIG.PORT || 4000);
-    this.discoverCloudflaredTunnel().catch(() => {});
+  public startDiscovery(localPort: number = CONFIG.PORT || 4000, intervalMs = 4000): void {
+    this.stopping = false;
+    this.ensureCloudflaredRunning(localPort);
+    this.discoverCloudflaredTunnel().then(() => this.verifyActiveTunnel()).catch(() => { });
+
     if (this.pollTimer) clearInterval(this.pollTimer);
     this.pollTimer = setInterval(async () => {
       if (this.isChecking) return;
       this.isChecking = true;
       try {
-        if (this.activeTunnelUrl) {
-          const live = await this.isUrlLive(this.activeTunnelUrl);
-          if (!live) {
-            logger.warn('[TunnelService] Heartbeat: active tunnel URL failed DNS lookup. Invalidating...', { deadUrl: this.activeTunnelUrl });
-            this.activeTunnelUrl = null;
+        if (!this.managedChild) {
+          if (!this.fallbackTunnelChild) {
             if (this.cloudflareBlocked) {
-              if (this.fallbackTunnelChild) {
-                try { this.fallbackTunnelChild.kill('SIGTERM'); } catch {}
-                this.fallbackTunnelChild = null;
-              }
-              this.ensureSshTunnelRunning(CONFIG.PORT || 4000);
+              this.ensureSshTunnelRunning(localPort);
             } else {
-              this.restartCloudflared(CONFIG.PORT || 4000);
+              this.ensureCloudflaredRunning(localPort);
             }
-            return;
           }
         }
-        if (this.cloudflareBlocked) {
-          this.ensureSshTunnelRunning(CONFIG.PORT || 4000);
-        } else {
-          this.ensureCloudflaredRunning(CONFIG.PORT || 4000);
-          await this.discoverCloudflaredTunnel();
-        }
+        if (this.managedChild && this.metricsOwner === this.managedChild) await this.discoverCloudflaredTunnel();
+        if (this.candidateTunnelUrl) await this.verifyActiveTunnel();
       } finally {
         this.isChecking = false;
       }
     }, intervalMs);
+
     if (this.pollTimer.unref) {
       this.pollTimer.unref();
     }
@@ -564,19 +556,10 @@ class TunnelService {
   }
 
   public stop(): void {
+    this.stopping = true;
     this.stopDiscovery();
-    if (this.cloudflaredChild) {
-      try {
-        this.cloudflaredChild.kill('SIGTERM');
-      } catch {}
-      this.cloudflaredChild = null;
-    }
-    if (this.fallbackTunnelChild) {
-      try {
-        this.fallbackTunnelChild.kill('SIGTERM');
-      } catch {}
-      this.fallbackTunnelChild = null;
-    }
+    this.stopChildren();
+    this.setActiveTunnelUrl(null);
   }
 }
 

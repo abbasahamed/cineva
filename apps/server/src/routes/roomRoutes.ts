@@ -1,10 +1,12 @@
 import { prisma } from "../db.js";
 import { Router, Request, Response } from 'express';
 import { roomManager } from '../services/roomManager.js';
-import { mediaStorage } from '../services/mediaStorage.js';
+import { mediaStorage, DEMO_MEDIA_DURATION_SECONDS } from '../services/mediaStorage.js';
 import { CreateRoomSchema, JoinRoomSchema } from '@cineva/shared';
+import { logger } from '../utils/logger.js';
 
 const router = Router();
+const sampleMediaLocks = new Set<string>();
 
 // POST /api/rooms - Create Room
 router.post('/', async (req: Request, res: Response) => {
@@ -38,6 +40,11 @@ router.post('/demo', async (req: Request, res: Response) => {
 // POST /api/rooms/:roomCode/sample-media - Attach demo media to room
 router.post('/:roomCode/sample-media', async (req: Request, res: Response) => {
   try {
+    const sessionId = (req.body?.sessionId as string) || (req.headers['x-session-id'] as string);
+    if (!sessionId) {
+      res.status(401).json({ error: 'Host authorization required' });
+      return;
+    }
     const rawCode = req.params.roomCode;
     const roomCode = Array.isArray(rawCode) ? rawCode[0] : rawCode;
     const room = await roomManager.getRoomByCode(roomCode);
@@ -45,17 +52,36 @@ router.post('/:roomCode/sample-media', async (req: Request, res: Response) => {
       res.status(404).json({ error: 'Room not found' });
       return;
     }
-    const demoMedia = mediaStorage.ensureDemoMedia();
-    await roomManager.attachMedia(room.id, {
-      title: 'Big Buck Bunny (Sample HD)',
-      filename: demoMedia.filename,
-      mimeType: demoMedia.mimeType,
-      size: demoMedia.size,
-      storageKey: demoMedia.storageKey,
-      duration: 60,
-    });
-    const updated = await roomManager.getRoomInfo(room.id);
-    res.json({ success: true, room: updated });
+    if (room.hostSessionId !== sessionId) {
+      res.status(403).json({ error: 'Only the room host can attach sample media' });
+      return;
+    }
+    if (room.media) {
+      res.status(409).json({ error: 'Room already has media' });
+      return;
+    }
+    if (sampleMediaLocks.has(room.id)) {
+      res.status(409).json({ error: 'Sample media attachment already in progress' });
+      return;
+    }
+    sampleMediaLocks.add(room.id);
+    try {
+      const latestRoom = await roomManager.getRoomByCode(roomCode);
+      if (latestRoom?.media) {
+        res.status(409).json({ error: 'Room already has media' });
+        return;
+      }
+      const demoMedia = mediaStorage.ensureDemoMedia();
+      await roomManager.attachMedia(room.id, {
+        title: 'Big Buck Bunny (Sample HD)', filename: demoMedia.filename,
+        mimeType: demoMedia.mimeType, size: demoMedia.size,
+        storageKey: demoMedia.storageKey, duration: DEMO_MEDIA_DURATION_SECONDS,
+      });
+      const updated = await roomManager.getRoomInfo(room.id);
+      res.json({ success: true, room: updated });
+    } finally {
+      sampleMediaLocks.delete(room.id);
+    }
   } catch (err: any) {
     const status = typeof err.statusCode === 'number' ? err.statusCode : 500;
     res.status(status).json({ error: err.message || 'Failed to attach sample media' });
@@ -95,7 +121,7 @@ router.get('/:roomCode', async (req: Request, res: Response) => {
     const roomInfo = await roomManager.getRoomInfo(room.id);
     res.json(roomInfo);
   } catch (err: any) {
-    console.error('Error fetching room:', err);
+    logger.error('room_fetch_failed', { message: err?.message });
     res.status(500).json({ error: 'Failed to fetch room details' });
   }
 });
@@ -116,7 +142,7 @@ router.post('/:roomCode/join', async (req: Request, res: Response) => {
     const result = await roomManager.joinRoom(parsed.data);
     res.json(result);
   } catch (err: any) {
-    console.error('Error joining room:', err);
+    logger.warn('room_join_rejected', { message: err?.message });
     res.status(400).json({ error: err.message || 'Failed to join room' });
   }
 });
@@ -136,8 +162,11 @@ router.post("/:roomId/abort", async (req: Request, res: Response) => {
     });
 
     if (!room) {
-      // Room was already deleted or aborted (idempotent cleanup)
-      await roomManager.cleanupRoomMedia(roomId);
+      // Room was already deleted (idempotent). Only sweep leftovers for ids shaped like a
+      // real room id, never shared dirs such as temp/ or demo/.
+      if (/^c[a-z0-9]{20,32}$/.test(roomId)) {
+        await roomManager.cleanupRoomMedia(roomId);
+      }
       res.json({ success: true, message: "Room already cleaned up" });
       return;
     }
@@ -164,7 +193,7 @@ router.post("/:roomId/abort", async (req: Request, res: Response) => {
 
     res.json({ success: true, message: "Room and uploads aborted successfully" });
   } catch (err: any) {
-    console.error("Error aborting room:", err);
+    logger.error('room_abort_failed', { message: err?.message });
     res.status(500).json({ error: "Failed to abort room" });
   }
 });

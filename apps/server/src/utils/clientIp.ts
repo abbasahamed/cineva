@@ -1,28 +1,19 @@
 import { Request } from 'express';
-import { tunnelService } from '../services/tunnelService.js';
+import { isIP } from 'net';
 
 /**
- * Resolves client IP address with strict tunnel verification.
- * Only trusts CF-Connecting-IP header when the request actually originates
- * through the Cloudflare tunnel (verified via cf-ray signature or active tunnel host),
- * preventing direct connection header spoofing attacks.
+ * Trust forwarded client identity only from an explicitly configured proxy socket.
+ * Set TRUSTED_PROXY_IPS to the proxy's direct peer address (for local cloudflared,
+ * usually 127.0.0.1 and/or ::1) only when that listener is proxy-only.
  */
 export function getClientIp(req: Request): string {
-  const host = req.get('host') || '';
+  const peer = req.socket.remoteAddress || req.ip || '';
   const cfConnectingIp = req.headers['cf-connecting-ip'];
-  const hasCfRay = Boolean(req.headers['cf-ray']);
-  const activeTunnel = tunnelService.getActiveTunnelUrl();
-  let isTunnelHost = host.includes('trycloudflare.com');
-  if (!isTunnelHost && activeTunnel) {
-    try {
-      isTunnelHost = host.includes(new URL(activeTunnel).host);
-    } catch {}
-  }
-
-  if (cfConnectingIp && (hasCfRay || isTunnelHost)) {
+  const trustedPeers = (process.env.TRUSTED_PROXY_IPS || '').split(',').map((ip) => ip.trim()).filter(Boolean);
+  if (trustedPeers.includes(peer) && cfConnectingIp) {
     const rawIp = Array.isArray(cfConnectingIp) ? cfConnectingIp[0] : cfConnectingIp;
-    return String(rawIp).trim();
+    const clientIp = String(rawIp).trim();
+    if (isIP(clientIp)) return clientIp;
   }
-
-  return req.ip || req.socket.remoteAddress || '127.0.0.1';
+  return peer || 'unknown';
 }

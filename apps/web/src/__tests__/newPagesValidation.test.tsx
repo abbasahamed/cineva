@@ -49,7 +49,6 @@ describe('New Cineva Pages — Validation & Prefill Tests', () => {
           roomCode: 'OPT123',
           name: "Abbas's Room",
           hostParticipantId: 'part-123',
-          hostSessionId: 'sess-123',
           settings: {
             allowGuestControl: true,
             maxParticipants: 10,

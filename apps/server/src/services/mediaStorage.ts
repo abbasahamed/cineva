@@ -2,6 +2,9 @@ import fs from "fs";
 import path from "path";
 import { Request, Response } from "express";
 import { CONFIG } from "../config.js";
+import { tunnelService } from './tunnelService.js';
+import { isAllowedOrigin } from '../utils/originPolicy.js';
+import { logger } from '../utils/logger.js';
 
 export interface SavedMediaResult {
   storageKey: string;
@@ -85,7 +88,7 @@ export class LocalMediaStorage {
         }
       }
     } catch (err) {
-      console.error(`Failed to delete local media file ${storageKey}:`, err);
+      logger.error('media_delete_failed', { storageKey, message: (err as Error)?.message });
     }
   }
 
@@ -141,16 +144,20 @@ export class LocalMediaStorage {
         contentType = "video/ogg";
       }
 
-      const origin = (req.headers.origin as string) || "*";
+      const origin = req.headers.origin as string | undefined;
+      const allowedOrigin = isAllowedOrigin(origin, tunnelService.getActiveTunnelUrl());
       const corsHeaders: Record<string, string> = {
-        "Access-Control-Allow-Origin": origin,
-        "Access-Control-Allow-Credentials": "true",
         "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
         "Access-Control-Allow-Headers": "Range, Content-Type, Accept, Origin",
         "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges, ETag, Last-Modified",
         "Cross-Origin-Resource-Policy": "cross-origin",
         "Connection": "keep-alive",
       };
+
+      if (origin && allowedOrigin) {
+        corsHeaders["Access-Control-Allow-Origin"] = origin;
+        corsHeaders["Access-Control-Allow-Credentials"] = "true";
+      }
 
       if (req.method === "OPTIONS") {
         res.writeHead(204, corsHeaders);
@@ -170,21 +177,20 @@ export class LocalMediaStorage {
         return;
       }
 
-      if (range) {
-        const parts = range.replace(/bytes=/, "").split("-");
-        const start = parseInt(parts[0], 10);
-        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+      const byteRange = range ? parseByteRange(range, fileSize) : null;
+      if (byteRange === "unsatisfiable") {
+        res.status(416).set({
+          ...corsHeaders,
+          "Content-Range": `bytes */${fileSize}`,
+        }).send("Requested Range Not Satisfiable");
+        return;
+      }
 
-        if (start >= fileSize || end >= fileSize || start > end) {
-          res.status(416).set({
-            ...corsHeaders,
-            "Content-Range": `bytes */${fileSize}`,
-          }).send("Requested Range Not Satisfiable");
-          return;
-        }
-
+      if (byteRange) {
+        const { start, end } = byteRange;
         const chunkSize = end - start + 1;
         const fileStream = fs.createReadStream(filePath, { start, end });
+        pipeSafely(fileStream, res, storageKey);
 
         res.writeHead(206, {
           ...corsHeaders,
@@ -197,7 +203,6 @@ export class LocalMediaStorage {
           "Last-Modified": lastModified,
         });
 
-        fileStream.pipe(res);
       } else {
         res.writeHead(200, {
           ...corsHeaders,
@@ -209,10 +214,10 @@ export class LocalMediaStorage {
           "Last-Modified": lastModified,
         });
 
-        fs.createReadStream(filePath).pipe(res);
+        pipeSafely(fs.createReadStream(filePath), res, storageKey);
       }
     } catch (err) {
-      console.error("Error streaming local media file:", err);
+      logger.error('media_stream_failed', { storageKey, message: (err as Error)?.message });
       if (!res.headersSent) {
         res.status(500).json({ error: "Failed to stream media file" });
       }
@@ -246,6 +251,41 @@ export class LocalMediaStorage {
     };
   }
 }
+
+/**
+ * Parses a single-range `Range` header (RFC 9110). Returns null to serve the full
+ * body (absent, malformed or multi-range headers), or "unsatisfiable" for a 416.
+ */
+export function parseByteRange(header: string, fileSize: number): { start: number; end: number } | "unsatisfiable" | null {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!match || (match[1] === "" && match[2] === "")) return null;
+  if (fileSize === 0) return "unsatisfiable";
+  if (match[1] === "") {
+    // Suffix range: the last N bytes.
+    const suffix = Number(match[2]);
+    if (suffix === 0) return "unsatisfiable";
+    return { start: Math.max(0, fileSize - suffix), end: fileSize - 1 };
+  }
+  const start = Number(match[1]);
+  const end = match[2] === "" ? fileSize - 1 : Math.min(Number(match[2]), fileSize - 1);
+  if (start >= fileSize || start > end) return "unsatisfiable";
+  return { start, end };
+}
+
+// A read error (e.g. the file was removed by room cleanup mid-stream) must end this
+// response only; an unhandled stream 'error' event would crash the whole server.
+function pipeSafely(stream: fs.ReadStream, res: Response, storageKey: string): void {
+  stream.on("error", (err) => {
+    logger.warn('media_stream_aborted', { storageKey, message: err.message });
+    if (!res.headersSent) res.status(404).json({ error: "Media file not found" });
+    else res.destroy();
+  });
+  res.on("close", () => stream.destroy());
+  stream.pipe(res);
+}
+
+// Length of the bundled demo clip (uploads/demo/sample_video.mp4).
+export const DEMO_MEDIA_DURATION_SECONDS = 120;
 
 // Type alias so any existing MediaStorage annotations continue to type-check
 export type MediaStorage = LocalMediaStorage;

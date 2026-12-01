@@ -4,7 +4,7 @@ import {
   AudioTrackInfo,
   SubtitleTrackInfo,
 } from '@cineva/shared';
-import { MediaAnalysis, MediaStreamInfo } from './mediaAnalyzer.js';
+import { MediaAnalysis } from './mediaAnalyzer.js';
 
 const TEXT_SUBTITLE_CODECS = new Set([
   'subrip',

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import request from "supertest";
 import path from "path";
 import fs from "fs";
@@ -7,6 +7,7 @@ import { prisma } from "../db.js";
 import { roomManager } from "../services/roomManager.js";
 import { mediaStorage } from "../services/mediaStorage.js";
 import { CONFIG } from "../config.js";
+import { mediaJobQueue } from "../services/media/mediaJobQueue.js";
 
 describe("Exclusive Local Storage & Direct Upload Test Suite", () => {
   let roomId: string;
@@ -127,6 +128,24 @@ describe("Exclusive Local Storage & Direct Upload Test Suite", () => {
   });
 
   describe("3. Local Storage Lifecycle & File Serving", () => {
+    it("returns 503 and removes the staged file when queue registration fails", async () => {
+      const enqueue = vi.spyOn(mediaJobQueue, "enqueueMediaProcessing")
+        .mockRejectedValueOnce(new Error("queue unavailable"));
+      const before = new Set(fs.readdirSync(path.join(CONFIG.MEDIA_STORAGE_PATH, "temp")));
+      const res = await request(app)
+        .post("/api/media/upload")
+        .field("roomId", roomId)
+        .field("sessionId", hostSessionId)
+        .attach("video", Buffer.from("test video bytes"), "queue_failure.mp4");
+
+      expect(res.status).toBe(503);
+      expect(res.status).not.toBe(201);
+      expect(enqueue).toHaveBeenCalledOnce();
+      const after = fs.readdirSync(path.join(CONFIG.MEDIA_STORAGE_PATH, "temp"));
+      expect(after.filter((name) => !before.has(name))).toHaveLength(0);
+      enqueue.mockRestore();
+    });
+
     it("saves uploaded file locally and returns 201 processing status", async () => {
       const dummyHeader = Buffer.from(
         "AAAAHGZ0eXBtcDQyAAAAAG1wNDJpc29tYXZjMQAAAAhmcmVlAAAGpm1kYXQAAAAAAA",

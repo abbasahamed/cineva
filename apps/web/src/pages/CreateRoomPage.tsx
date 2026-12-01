@@ -9,12 +9,9 @@ import {
 } from '../services/api.js';
 import {
   getRoomInviteUrl,
-  shareOnWhatsApp,
+  shareRoomInviteOnWhatsApp,
   copyToClipboard,
-  isPrivateAddress,
 } from '../utils/inviteUtils.js';
-import { socketService } from '../services/socket.js';
-import { SOCKET_EVENTS } from '@cineva/shared';
 import { LiquidGlassCursor } from '../components/LiquidGlassCursor';
 
 export const CreateRoomPage: React.FC = () => {
@@ -25,7 +22,7 @@ export const CreateRoomPage: React.FC = () => {
   const [roomTitle, setRoomTitle] = useState('');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isSample, setIsSample] = useState(false);
-  const [allowGuestControl, setAllowGuestControl] = useState(false);
+  const allowGuestControl = false; // Guest control is toggled from inside the room.
 
   // Errors & UI states
   const [nameError, setNameError] = useState('');
@@ -35,15 +32,12 @@ export const CreateRoomPage: React.FC = () => {
   // Preparing / Ready state
   const [isPreparing, setIsPreparing] = useState(false);
   const [isReady, setIsReady] = useState(false);
-  const [currentStage, setCurrentStage] = useState(0); // 0: Uploading, 1: Analyzing, 2: Converting, 3: Ready, 4: All Done
   const [progressBarWidth, setProgressBarWidth] = useState(0);
   const [progressStateText, setProgressStateText] = useState('Uploading');
   const [etaText, setEtaText] = useState('');
-  const [inviteLink, setInviteLink] = useState('');
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState('');
   const [createdRoomCode, setCreatedRoomCode] = useState<string | null>(null);
-  const [lanInviteLink, setLanInviteLink] = useState('');
 
   // Refs
   const nameInputRef = useRef<HTMLInputElement>(null);
@@ -120,12 +114,9 @@ export const CreateRoomPage: React.FC = () => {
   const handleCopy = async () => {
     if (!createdRoomCode) return;
     try {
-      const link = await getRoomInviteUrl(createdRoomCode, {
-        forceRefresh: !inviteLink || isPrivateAddress(inviteLink),
-      });
+      const link = await getRoomInviteUrl(createdRoomCode, { forceRefresh: true });
       const ok = await copyToClipboard(link);
       if (ok) {
-        setInviteLink(link);
         setCopied(true);
         setCopyError('');
         setTimeout(() => setCopied(false), 2000);
@@ -140,15 +131,12 @@ export const CreateRoomPage: React.FC = () => {
   const handleWhatsAppShare = async () => {
     if (!createdRoomCode) return;
     try {
-      const link = await getRoomInviteUrl(createdRoomCode, {
-        forceRefresh: !inviteLink || isPrivateAddress(inviteLink),
-      });
-      setInviteLink(link);
-      setCopyError('');
-      const win = shareOnWhatsApp(link);
-      if (!win) {
+      const link = await shareRoomInviteOnWhatsApp(createdRoomCode);
+      if (!link) {
         setCopyError('Popup blocked: please allow popups to open WhatsApp.');
+        return;
       }
+      setCopyError('');
     } catch (err: any) {
       setCopyError(err.message || 'Public invite link unavailable: active public tunnel or deployed domain required.');
     }
@@ -166,7 +154,6 @@ export const CreateRoomPage: React.FC = () => {
     }
     setIsPreparing(false);
     setIsReady(false);
-    setCurrentStage(0);
     setProgressBarWidth(0);
     setProgressStateText('Uploading');
     setEtaText('');
@@ -193,7 +180,6 @@ export const CreateRoomPage: React.FC = () => {
     setIsPreparing(true);
     setIsReady(false);
     isCancelledRef.current = false;
-    setCurrentStage(0);
     setProgressBarWidth(5);
     setProgressStateText('Creating room');
     setEtaText('');
@@ -218,7 +204,6 @@ export const CreateRoomPage: React.FC = () => {
 
         // Animate fast preparation stages matching prototype
         setProgressBarWidth(40);
-        setCurrentStage(1);
         setProgressStateText('Analyzing');
         setEtaText('Checking audio and subtitle tracks…');
 
@@ -226,7 +211,6 @@ export const CreateRoomPage: React.FC = () => {
         if (isCancelledRef.current) return;
 
         setProgressBarWidth(80);
-        setCurrentStage(2);
         setProgressStateText('Converting');
         setEtaText('Almost ready…');
 
@@ -234,18 +218,11 @@ export const CreateRoomPage: React.FC = () => {
         if (isCancelledRef.current) return;
 
         setProgressBarWidth(100);
-        setCurrentStage(3);
         setProgressStateText('Ready');
         setEtaText('');
 
-        try {
-          const invite = await getRoomInviteUrl(demoResult.room.roomCode);
-          if (invite && !isPrivateAddress(invite)) {
-            setInviteLink(invite);
-          }
-        } catch {
-          // Public link will be resolved on demand or prompt error when user clicks copy/whatsapp
-        }
+        // Warm the invite-URL cache so Copy/WhatsApp respond instantly (keeps WhatsApp's popup inside the click gesture).
+        await getRoomInviteUrl(demoResult.room.roomCode).catch(() => {});
 
         await new Promise((r) => setTimeout(r, 300));
         if (isCancelledRef.current) return;
@@ -270,22 +247,8 @@ export const CreateRoomPage: React.FC = () => {
         sessionStorage.setItem(`cineva_session_${roomResult.room.roomCode}`, roomResult.hostSessionId);
         sessionStorage.setItem(`sw_name_${roomResult.room.roomCode}`, trimmedName);
 
-        // Resolve public base invite URL
-        try {
-          const invite = await getRoomInviteUrl(roomResult.room.roomCode);
-          if (invite && !isPrivateAddress(invite)) {
-            setInviteLink(invite);
-          }
-        } catch {
-          // Public link will be resolved on demand or prompt error when user clicks copy/whatsapp
-        }
-
-        try {
-          const lan = await getRoomInviteUrl(roomResult.room.roomCode, { useLan: true });
-          if (lan) {
-            setLanInviteLink(lan);
-          }
-        } catch {}
+        // Warm the invite-URL cache so Copy/WhatsApp respond instantly (keeps WhatsApp's popup inside the click gesture).
+        await getRoomInviteUrl(roomResult.room.roomCode).catch(() => {});
 
         // Upload media with real progress tracking
         await uploadMedia(
@@ -297,7 +260,6 @@ export const CreateRoomPage: React.FC = () => {
             if (isCancelledRef.current) return;
             const uploadMapped = Math.round(pct * 0.5); // 0..50%
             setProgressBarWidth(Math.max(5, uploadMapped));
-            setCurrentStage(0);
             setProgressStateText('Uploading');
 
             const elapsedSec = (Date.now() - uploadStartTimeRef.current) / 1000;
@@ -315,7 +277,6 @@ export const CreateRoomPage: React.FC = () => {
 
         // Complete
         setProgressBarWidth(100);
-        setCurrentStage(3);
         setProgressStateText('Ready');
         setEtaText('');
 
@@ -342,24 +303,10 @@ export const CreateRoomPage: React.FC = () => {
         sessionStorage.setItem(`cineva_session_${roomResult.room.roomCode}`, roomResult.hostSessionId);
         sessionStorage.setItem(`sw_name_${roomResult.room.roomCode}`, trimmedName);
 
-        try {
-          const invite = await getRoomInviteUrl(roomResult.room.roomCode);
-          if (invite && !isPrivateAddress(invite)) {
-            setInviteLink(invite);
-          }
-        } catch {
-          // Public link will be resolved on demand or prompt error when user clicks copy/whatsapp
-        }
-
-        try {
-          const lan = await getRoomInviteUrl(roomResult.room.roomCode, { useLan: true });
-          if (lan) {
-            setLanInviteLink(lan);
-          }
-        } catch {}
+        // Warm the invite-URL cache so Copy/WhatsApp respond instantly (keeps WhatsApp's popup inside the click gesture).
+        await getRoomInviteUrl(roomResult.room.roomCode).catch(() => {});
 
         setProgressBarWidth(100);
-        setCurrentStage(3);
         setProgressStateText('Ready');
         setEtaText('');
         setIsReady(true);
@@ -712,33 +659,9 @@ export const CreateRoomPage: React.FC = () => {
                 {copyError}
               </p>
             )}
-            {lanInviteLink && (
-              <div style={{ width: '100%', marginTop: 4, borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: 8 }}>
-                <button
-                  type="button"
-                  className="btn frost"
-                  style={{
-                    width: '100%',
-                    height: 32,
-                    fontSize: 11,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 6,
-                    borderRadius: 10,
-                  }}
-                  onClick={async () => {
-                    const ok = await copyToClipboard(lanInviteLink);
-                    if (ok) {
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 2000);
-                    }
-                  }}
-                >
-                  <span>Copy Local Wi-Fi Link</span>
-                </button>
-              </div>
-            )}
+            <div style={{ width: '100%', marginBottom: 10, padding: '8px 12px', borderRadius: 12, background: 'rgba(99, 102, 241, 0.1)', border: '1px solid rgba(99, 102, 241, 0.2)', fontSize: 11.5, color: 'rgba(199, 210, 254, 0.95)', lineHeight: 1.4, textAlign: 'center' }}>
+              Works on Wi-Fi and mobile data. No additional app installation required.
+            </div>
             <button
               type="button"
               className="btn-primary"

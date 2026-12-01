@@ -35,6 +35,16 @@ export interface MediaJob {
   filename: string;
   title?: string;
   createdAt: number;
+  state: MediaJobState;
+}
+
+export type MediaJobState = 'REGISTERING' | 'QUEUED' | 'RUNNING' | 'CANCELLED' | 'COMPLETED' | 'FAILED';
+
+export class MediaRegistrationError extends Error {
+  constructor(message: string, public readonly ownership: 'route' | 'queue' | 'uncertain') {
+    super(message);
+    this.name = 'MediaRegistrationError';
+  }
 }
 
 export class MediaJobQueue {
@@ -43,16 +53,21 @@ export class MediaJobQueue {
   private maxConcurrentTranscodes = 1;
   private activeJobMap = new Map<string, MediaJob>();
   private cancelledRoomIds = new Set<string>();
+  private cancelledJobIds = new Set<string>();
 
   constructor(maxConcurrent = 1) {
     this.maxConcurrentTranscodes = maxConcurrent;
+  }
+
+  private isCancelled(job: MediaJob): boolean {
+    return job.state === 'CANCELLED' || this.cancelledJobIds.has(job.id);
   }
 
   /**
    * Cancels all queued and active media processing jobs for a specific room.
    * Ensures late-completing jobs cannot publish MEDIA_READY or register media.
    */
-  async cancelJobsForRoom(roomId: string): Promise<void> {
+  async cancelJobsForRoom(roomId: string): Promise<boolean> {
     this.cancelledRoomIds.add(roomId);
 
     // 1. Remove and cleanup all queued jobs for this room
@@ -73,10 +88,15 @@ export class MediaJobQueue {
     // 2. Kill FFmpeg if currently processing for this room
     const activeJob = this.activeJobMap.get(roomId);
     if (activeJob) {
-      transcodingService.cancelJob(activeJob.id);
-      hlsPackager.cancelJob(activeJob.id);
+      this.activeJobMap.delete(roomId);
+      const results = await Promise.all([
+        transcodingService.cancelJob(activeJob.id),
+        hlsPackager.cancelJob(activeJob.id),
+      ]);
+      if (!results.every(Boolean)) return false;
       logger.info("[MediaJobQueue] Cancelled active transcoding/HLS job for room", { jobId: activeJob.id, roomId });
     }
+    return true;
   }
 
   hasActiveJobsForRoom(roomId: string): boolean {
@@ -91,7 +111,26 @@ export class MediaJobQueue {
     source: string | { storageKey: string; filename?: string; size?: number },
     filename: string,
     title?: string
-  ): Promise<void> {
+  ): Promise<{ accepted: true; jobId: string }> {
+    // 0. Rejection check: A room entering or in termination must not accept new media jobs
+    if (this.cancelledRoomIds.has(roomId)) {
+      if (typeof source === "string") {
+        tempFileLifecycle.safeDeleteFile(source, true);
+      }
+      throw new Error("Cannot process media: room has been terminated or cancelled");
+    }
+
+    const room = await prisma.room.findUnique({
+      where: { id: roomId },
+      select: { status: true },
+    });
+    if (!room || room.status !== "active") {
+      if (typeof source === "string") {
+        tempFileLifecycle.safeDeleteFile(source, true);
+      }
+      throw new Error("Cannot process media: room is not active");
+    }
+
     const jobId = `job_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
     const isStorageKey = typeof source === "object";
     const job: MediaJob = {
@@ -103,6 +142,7 @@ export class MediaJobQueue {
       filename,
       title,
       createdAt: Date.now(),
+      state: 'REGISTERING',
     };
 
     const safeTitle = title || filename.replace(/\.[^/.]+$/, "").replace(/[_-]/g, " ");
@@ -149,14 +189,36 @@ export class MediaJobQueue {
       tempFileLifecycle.registerActiveFile(job.localSourcePath);
     }
 
-    this.queue.push(job);
+    try {
+      this.queue.push(job);
+      job.state = 'QUEUED';
+    } catch (error) {
+      this.cancelledJobIds.add(jobId);
+      try {
+        await prisma.media.deleteMany({
+          where: { roomId, storageKey: initialStorageKey, status: 'processing' },
+        });
+      } catch (rollbackError: any) {
+        throw new MediaRegistrationError(
+          `Media registration rollback failed: ${rollbackError?.message || 'unknown error'}`,
+          'uncertain'
+        );
+      }
+      throw new MediaRegistrationError((error as any)?.message || 'Media queue rejected the job', 'route');
+    }
     this.processNext();
+    return { accepted: true, jobId };
   }
 
   /**
    * Cancels a job by jobId (whether queued or currently executing).
    */
   async cancelJob(jobId: string): Promise<boolean> {
+    this.cancelledJobIds.add(jobId);
+    const queuedJob = this.queue.find((j) => j.id === jobId);
+    if (queuedJob) queuedJob.state = 'CANCELLED';
+    const activeJob = Array.from(this.activeJobMap.values()).find((j) => j.id === jobId);
+    if (activeJob) activeJob.state = 'CANCELLED';
     const queuedIdx = this.queue.findIndex((j) => j.id === jobId);
     if (queuedIdx !== -1) {
       const [cancelledJob] = this.queue.splice(queuedIdx, 1);
@@ -168,8 +230,10 @@ export class MediaJobQueue {
       return true;
     }
 
-    const isTranscodingCancelled = transcodingService.cancelJob(jobId);
-    const isHlsCancelled = hlsPackager.cancelJob(jobId);
+    const [isTranscodingCancelled, isHlsCancelled] = await Promise.all([
+      transcodingService.cancelJob(jobId),
+      hlsPackager.cancelJob(jobId),
+    ]);
     return isTranscodingCancelled || isHlsCancelled;
   }
 
@@ -187,10 +251,14 @@ export class MediaJobQueue {
     const job = this.queue.shift();
     if (!job) return;
 
+    if (job.state !== 'QUEUED' || this.cancelledJobIds.has(job.id)) return;
+    job.state = 'RUNNING';
     this.activeJobsCount++;
     try {
       await this.runJob(job);
+      if (job.state === 'RUNNING') job.state = 'COMPLETED';
     } catch (err: any) {
+      job.state = 'FAILED';
       logger.error("Media processing job unhandled error", { jobId: job.id, message: err.message });
     } finally {
       this.activeJobsCount--;
@@ -200,6 +268,7 @@ export class MediaJobQueue {
 
   private async runJob(job: MediaJob) {
     const { roomId, localSourcePath, sourceStorageKey, sourceSize, filename, title } = job;
+    if (job.state !== 'RUNNING' || this.cancelledJobIds.has(job.id)) return;
     logger.info("Starting media processing job", { jobId: job.id, roomId, filename, sourceStorageKey });
 
     this.activeJobMap.set(roomId, job);
@@ -214,6 +283,7 @@ export class MediaJobQueue {
     }
 
     try {
+      if (this.isCancelled(job)) return;
       // Pre-execution check: abort if room is no longer active / cancelled
       if (!(await this.isRoomActive(roomId))) {
         logger.info("[MediaJobQueue] Aborting job start for cancelled room", { jobId: job.id, roomId });
@@ -365,7 +435,7 @@ export class MediaJobQueue {
           inputPath: actualSourcePath,
           outputDir: hlsOutputDir,
           analysis,
-          onProgress: async (progressPercent, speed, etaSeconds, stage) => {
+          onProgress: async (progressPercent, speed, etaSeconds) => {
             const scaledPercent = Math.min(99, Math.max(5, progressPercent));
             await prisma.media.updateMany({
               where: { roomId, status: "processing" },
@@ -382,6 +452,7 @@ export class MediaJobQueue {
             });
           },
           onInitialSegmentsReady: async () => {
+            if (this.isCancelled(job) || !(await this.isRoomActive(roomId))) return;
             if (!earlyPlaybackTriggered) {
               earlyPlaybackTriggered = true;
               logger.info("[MediaJobQueue] Initial HLS segments ready, broadcasting early playback", { roomId });
@@ -406,6 +477,7 @@ export class MediaJobQueue {
 
         const convertedFilename = `${filename.replace(/\.[^/.]+$/, "")}.mp4`;
         // Update DB to READY state with finalized VOD manifest
+        if (this.isCancelled(job)) return;
         await prisma.media.update({
           where: { roomId },
           data: {
@@ -481,6 +553,7 @@ export class MediaJobQueue {
           }
         });
 
+        if (this.isCancelled(job)) return;
         await prisma.media.update({
           where: { roomId },
           data: {
@@ -512,6 +585,7 @@ export class MediaJobQueue {
 
       const roomInfo = await roomManager.getRoomInfo(roomId);
       if (roomInfo) {
+        if (this.isCancelled(job)) return;
         broadcastToRoom(roomId, SOCKET_EVENTS.MEDIA_READY, {
           roomId,
           status: "ready",

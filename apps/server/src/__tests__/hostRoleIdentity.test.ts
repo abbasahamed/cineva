@@ -99,7 +99,7 @@ describe('Host Identity & Role State Regression Test Suite', () => {
     });
 
     expect(snapshot.isHost).toBe(true);
-    expect(snapshot.room.hostSessionId).toBe(hostSessionId);
+    expect(snapshot.room).not.toHaveProperty('hostSessionId');
     expect(snapshot.room.hostParticipantId).toBe(hostParticipantId);
     expect(snapshot.myParticipantId).toBe(hostParticipantId);
 
@@ -128,14 +128,14 @@ describe('Host Identity & Role State Regression Test Suite', () => {
     });
 
     expect(guestSnapshot.isHost).toBe(false);
-    expect(guestSnapshot.room.hostSessionId).toBe(hostSessionId);
+    expect(guestSnapshot.room).not.toHaveProperty('hostSessionId');
 
     const guestParticipant = guestSnapshot.participants.find((p) => p.sessionId === guestSessionId);
     expect(guestParticipant).toBeDefined();
     expect(guestParticipant?.isHost).toBe(false);
 
     // Host participant in participant list still has isHost === true
-    const hostInList = guestSnapshot.participants.find((p) => p.sessionId === hostSessionId);
+    const hostInList = guestSnapshot.participants.find((p) => p.id === hostParticipantId);
     expect(hostInList?.isHost).toBe(true);
   });
 
@@ -162,7 +162,7 @@ describe('Host Identity & Role State Regression Test Suite', () => {
     });
 
     expect(refreshedSnapshot.isHost).toBe(true);
-    expect(refreshedSnapshot.room.hostSessionId).toBe(hostSessionId);
+    expect(refreshedSnapshot.room).not.toHaveProperty('hostSessionId');
     expect(refreshedSnapshot.myParticipantId).toBe(hostParticipantId);
 
     hostSocket = newHostSocket;
@@ -185,7 +185,7 @@ describe('Host Identity & Role State Regression Test Suite', () => {
     });
 
     expect(reconnectedSnapshot.isHost).toBe(true);
-    expect(reconnectedSnapshot.room.hostSessionId).toBe(hostSessionId);
+    expect(reconnectedSnapshot.room).not.toHaveProperty('hostSessionId');
   });
 
   it('7. Host Can Control Playback: Host play/pause/seek succeeds and broadcasts to all clients', async () => {
@@ -232,7 +232,7 @@ describe('Host Identity & Role State Regression Test Suite', () => {
     hostSocket.emit(SOCKET_EVENTS.ROOM_UPDATE_SETTINGS, { allowGuestControl: true });
     const updateResult = await updatePromise;
 
-    expect(updateResult.room.hostSessionId).toBe(hostSessionId);
+    expect(updateResult.room).not.toHaveProperty('hostSessionId');
     expect(updateResult.room.settings.allowGuestControl).toBe(true);
   });
 });

@@ -21,7 +21,10 @@ const RemoteAudioItem: React.FC<RemoteAudioItemProps> = React.memo(
         try {
           const playPromise = el.play();
           if (playPromise && typeof playPromise.catch === 'function') {
-            playPromise.catch((err) => {
+            playPromise.then(() => {
+              if (import.meta.env.DEV) console.debug('[WebRTC AUDIO DIAG] REMOTE_AUDIO_PLAYING', { peerId, muted: el.muted, volume: el.volume, tracks: stream.getAudioTracks().map((track) => ({ id: track.id, enabled: track.enabled, muted: track.muted, readyState: track.readyState })) });
+            }).catch((err) => {
+              if (import.meta.env.DEV) console.debug('[WebRTC AUDIO DIAG] REMOTE_AUDIO_PLAY_REJECTED', { peerId, name: err?.name, message: err?.message, muted: el.muted, volume: el.volume });
               if (err?.name !== 'NotAllowedError') {
                 console.debug(`[RemoteAudio] Autoplay blocked for ${peerId}:`, err);
               }

@@ -450,5 +450,26 @@ describe('WebRTC Video Calling Frontend Logic Unit Tests', () => {
       // Verify connection count didn't change
       expect((manager as any).peerConnections.size).toBe(1);
     });
+
+    it('8. renegotiates every existing mesh peer when the microphone is enabled late', async () => {
+      const audioTrack = { kind: 'audio', enabled: true, stop: vi.fn() };
+      vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: vi.fn().mockResolvedValue({ getAudioTracks: () => [audioTrack] }) } });
+      const peers = ['guest-1', 'guest-2'].map((id) => [id, {
+        signalingState: 'stable',
+        getTransceivers: () => [],
+        addTrack: vi.fn(),
+        getSenders: () => [],
+      } as any] as const);
+      const manager = new VideoCallManager({ onRemoteStream: vi.fn(), onRemotePeerLeft: vi.fn(), onConnectionStateChange: vi.fn(), onError: vi.fn() }, 'host');
+      (manager as any).peerConnections = new Map(peers);
+      const initiate = vi.spyOn(manager, 'initiateConnectionToPeer').mockResolvedValue(undefined);
+
+      await manager.enableMic();
+
+      expect(initiate).toHaveBeenCalledTimes(2);
+      expect(initiate).toHaveBeenCalledWith('guest-1');
+      expect(initiate).toHaveBeenCalledWith('guest-2');
+      for (const [, pc] of peers) expect(pc.addTrack).toHaveBeenCalledWith(audioTrack, expect.anything());
+    });
   });
 });

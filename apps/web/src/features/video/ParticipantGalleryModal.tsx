@@ -30,7 +30,6 @@ export const ParticipantGalleryModal: React.FC<ParticipantGalleryModalProps> = (
   onClose,
   roomTitle,
   participants,
-  sessionId,
   currentParticipantId,
   currentDisplayName,
   isHost,
@@ -108,8 +107,8 @@ export const ParticipantGalleryModal: React.FC<ParticipantGalleryModalProps> = (
     gridColsClass = 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 max-w-7xl';
   }
 
-  const localParticipant = participants.find((p) => p.sessionId === sessionId);
-  const remoteParticipants = participants.filter((p) => p.sessionId !== sessionId);
+  const localParticipant = participants.find((p) => p.id === currentParticipantId);
+  const remoteParticipants = participants.filter((p) => p.id !== currentParticipantId);
 
   return (
     <div

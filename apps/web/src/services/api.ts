@@ -75,10 +75,11 @@ export async function createRoom(data: CreateRoomInput, retries = 1): Promise<Cr
 /**
  * Attaches synthetic demo/sample media to an existing room in development.
  */
-export async function attachSampleMedia(roomCode: string): Promise<any> {
+export async function attachSampleMedia(roomCode: string, sessionId: string): Promise<any> {
   const res = await fetch(`${API_BASE}/rooms/${encodeURIComponent(roomCode)}/sample-media`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sessionId }),
   });
   if (!res.ok) {
     throw new Error("Failed to attach sample media to room");
@@ -88,16 +89,20 @@ export async function attachSampleMedia(roomCode: string): Promise<any> {
 
 export interface PublicUrlInfo {
   publicUrl: string | null;
+  tunnelStatus?: 'connected' | 'starting' | 'disconnected' | 'error';
   lanUrl: string | null;
+  lanIp?: string | null;
+  lanReachable?: boolean;
+  macFirewallWarning?: boolean;
   tunnelError: string | null;
   tunnelActive: boolean;
 }
 
 /**
  * Fetches the server's network diagnostic information:
- * - Active public tunnel URL (Cloudflare or SSH HTTPS fallback)
- * - Local Wi-Fi LAN address for local network access
- * - Real-time tunnel status and error
+ * - Local Wi-Fi LAN address for high-speed direct access
+ * - Active public tunnel URL (Cloudflare or SSH HTTPS demo)
+ * - Real-time connectivity and firewall diagnostics
  */
 export async function getNetworkSystemInfo(): Promise<PublicUrlInfo | null> {
   try {
@@ -105,10 +110,14 @@ export async function getNetworkSystemInfo(): Promise<PublicUrlInfo | null> {
       headers: { Accept: "application/json" },
     });
     if (!res.ok) return null;
-    const data = (await res.json()) as PublicUrlInfo;
+    const data = (await res.json()) as any;
     return {
       publicUrl: data.publicUrl ? data.publicUrl.trim().replace(/\/+$/, "") : null,
+      tunnelStatus: data.tunnelStatus || (data.tunnelActive ? 'connected' : 'disconnected'),
       lanUrl: data.lanUrl ? data.lanUrl.trim().replace(/\/+$/, "") : null,
+      lanIp: data.lanIp || null,
+      lanReachable: Boolean(data.lanReachable),
+      macFirewallWarning: Boolean(data.macFirewallWarning),
       tunnelError: data.tunnelError || null,
       tunnelActive: Boolean(data.tunnelActive),
     };
@@ -124,7 +133,21 @@ export async function getNetworkSystemInfo(): Promise<PublicUrlInfo | null> {
  */
 export async function getPublicUrl(): Promise<string | null> {
   const info = await getNetworkSystemInfo();
-  return info?.publicUrl || null;
+  if (!info?.publicUrl) return null;
+  try {
+    const hostname = new URL(info.publicUrl).hostname.toLowerCase();
+    const isCloudflareHost = hostname.endsWith('.trycloudflare.com');
+    const isPinggyHost = hostname.endsWith('.pinggy.net') || hostname.endsWith('.pinggy-free.link') || hostname.endsWith('.pinggy.link');
+    if (isCloudflareHost && !/^[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com$/.test(hostname)) return null;
+    if (isPinggyHost && !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.(?:free\.pinggy\.net|run\.pinggy-free\.link|pinggy\.link)$/.test(hostname)) return null;
+    const isManagedTunnel = isCloudflareHost || isPinggyHost;
+    if (isManagedTunnel && (!info.tunnelActive || info.tunnelStatus !== 'connected')) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return info.publicUrl;
 }
 
 /**
@@ -224,17 +247,6 @@ export async function checkRoom(roomCode: string): Promise<RoomCheckResult> {
   return res.json();
 }
 
-export async function getRoomDetails(roomCode: string): Promise<RoomInfo> {
-  const res = await fetch(`${API_BASE}/rooms/${encodeURIComponent(roomCode.toUpperCase())}`);
-
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: "Room not found" }));
-    throw new Error(err.error || "Room not found");
-  }
-
-  return res.json();
-}
-
 export async function joinRoom(roomCode: string, displayName: string, sessionId?: string): Promise<JoinRoomResponse> {
   const payload: JoinRoomInput = {
     roomCode: roomCode.toUpperCase(),
@@ -270,10 +282,11 @@ export async function uploadMedia(
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     const formData = new FormData();
-    formData.append("video", file);
+    // Fields must precede the file: the server authorizes the host before writing any bytes.
     formData.append("roomId", roomId);
     formData.append("sessionId", sessionId);
     if (title) formData.append("title", title);
+    formData.append("video", file);
 
     xhr.upload.addEventListener("progress", (e) => {
       if (e.lengthComputable && onProgress) {

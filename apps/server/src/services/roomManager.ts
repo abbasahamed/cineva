@@ -3,7 +3,7 @@ import path from 'path';
 import { prisma } from '../db.js';
 import { generateRoomCode, generateSessionId } from '../utils/idGenerator.js';
 import { syncEngine } from './syncEngine.js';
-import { mediaStorage } from './mediaStorage.js';
+import { mediaStorage, DEMO_MEDIA_DURATION_SECONDS } from './mediaStorage.js';
 import { mediaJobQueue } from './media/mediaJobQueue.js';
 import {
   CreateRoomInput,
@@ -16,7 +16,26 @@ import {
 import { CONFIG } from '../config.js';
 import { logger } from '../utils/logger.js';
 
+const RESERVED_MEDIA_DIRS = new Set(['temp', 'demo', 'fixtures', '_', '']);
+
 export class RoomManager {
+  private readonly mediaLocks = new Map<string, Promise<void>>();
+
+  async withMediaLock<T>(roomId: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.mediaLocks.get(roomId) || Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    this.mediaLocks.set(roomId, current);
+    await previous;
+    try {
+      return await work();
+    } finally {
+      release();
+      if (this.mediaLocks.get(roomId) === current) this.mediaLocks.delete(roomId);
+    }
+  }
+  private activeTerminationLocks: Map<string, Promise<void>> = new Map();
+
   /** Prunes expired rooms and inactive rooms after the grace period, plus cleans orphaned upload files. */
   async pruneStaleRooms(): Promise<number> {
     try {
@@ -45,7 +64,9 @@ export class RoomManager {
 
       const roomsToEnd = new Set<string>();
       for (const r of expiredRooms) {
-        roomsToEnd.add(r.id);
+        if (!mediaJobQueue.hasActiveJobsForRoom(r.id)) {
+          roomsToEnd.add(r.id);
+        }
       }
 
       for (const r of activeRooms) {
@@ -74,9 +95,19 @@ export class RoomManager {
           continue;
         }
 
-        // Check if host specifically is active
+        // Check if host specifically is active.
+        // A host is considered active if online OR within the host grace period (CONFIG.ROOM_GRACE_PERIOD_MS)
+        // This guarantees restart-safe disconnect recovery: if the server restarts while a host is disconnected,
+        // pruneStaleRooms will not terminate the room if the host is still within the grace period.
         const host = r.participants.find((p) => p.isHost || p.sessionId === r.hostSessionId);
-        const isHostActive = host ? isParticipantActive(host) : anyActive;
+        const hostGraceMs = CONFIG.ROOM_GRACE_PERIOD_MS || 120000;
+        const isHostWithinGrace = (p: { isOnline: boolean; lastSeenAt: Date }) => {
+          if (p.isOnline) return true;
+          const lastSeen = new Date(p.lastSeenAt).getTime();
+          return !isNaN(lastSeen) && lastSeen >= Date.now() - hostGraceMs;
+        };
+
+        const isHostActive = host ? isHostWithinGrace(host) : anyActive;
         if (!isHostActive) {
           roomsToEnd.add(r.id);
         }
@@ -235,9 +266,7 @@ export class RoomManager {
       roomId: room.id,
       roomCode: room.roomCode,
       hostId: hostParticipant.id,
-      hostSessionId: sessionId,
       participantId: hostParticipant.id,
-      userId: sessionId,
     });
 
     return {
@@ -265,7 +294,7 @@ export class RoomManager {
       mimeType: demoMedia.mimeType,
       size: demoMedia.size,
       storageKey: demoMedia.storageKey,
-      duration: 60,
+      duration: DEMO_MEDIA_DURATION_SECONDS,
     });
 
     const updatedRoom = await this.getRoomInfo(result.room.id);
@@ -383,7 +412,6 @@ export class RoomManager {
       roomCode: room.roomCode,
       name: room.name,
       hostParticipantId: room.hostParticipantId,
-      hostSessionId: room.hostSessionId,
       settings: {
         allowGuestControl: room.allowGuestControl,
         maxParticipants: room.maxParticipants,
@@ -509,7 +537,6 @@ export class RoomManager {
       room: roomInfo!,
       participant: {
         id: participant.id,
-        sessionId: participant.sessionId,
         displayName: participant.displayName,
         isHost: participant.isHost,
         joinedAt: participant.joinedAt.toISOString(),
@@ -535,7 +562,6 @@ export class RoomManager {
       if (!deduped.has(p.sessionId)) {
         deduped.set(p.sessionId, {
           id: p.id,
-          sessionId: p.sessionId,
           displayName: p.displayName,
           isHost: p.isHost,
           joinedAt: p.joinedAt.toISOString(),
@@ -561,7 +587,7 @@ export class RoomManager {
         },
       });
     } catch (err) {
-      console.error('Error updating participant online status:', err);
+      logger.error('participant_status_update_failed', { roomId, message: (err as Error)?.message });
     }
   }
 
@@ -635,7 +661,8 @@ export class RoomManager {
       }
 
       const safeRoomId = roomId.replace(/[^a-zA-Z0-9_-]/g, '_');
-      const roomDirPath = mediaStorage.getLocalPath(safeRoomId) || path.join(CONFIG.MEDIA_STORAGE_PATH, safeRoomId);
+      // Shared directories hold other rooms' in-flight uploads and demo assets.
+      const roomDirPath = RESERVED_MEDIA_DIRS.has(safeRoomId) ? null : mediaStorage.getLocalPath(safeRoomId);
       if (roomDirPath && fs.existsSync(roomDirPath)) {
         try {
           await fs.promises.rm(roomDirPath, { recursive: true, force: true }).catch(() => {});
@@ -660,14 +687,37 @@ export class RoomManager {
 
   /**
    * Ends a room and automatically cleans up all associated media files and jobs.
+   * Atomically transitions the room to 'terminating' / 'ended', cancels any queued jobs,
+   * awaits actual child process exit, cleans up media files safely, and completes the termination.
+   * Deduplicates concurrent endRoom calls for the same roomId using an in-memory promise lock.
    */
-  async endRoom(roomId: string) {
-    await prisma.room.update({
-      where: { id: roomId },
-      data: { status: 'ended' },
+  async endRoom(roomId: string): Promise<void> {
+    const existingTermination = this.activeTerminationLocks.get(roomId);
+    if (existingTermination) {
+      return existingTermination;
+    }
+
+    const terminationPromise = this.withMediaLock(roomId, async () => {
+      // 1. Immediately flag job queue so concurrent enqueue requests are rejected
+      await mediaJobQueue.cancelJobsForRoom(roomId);
+
+      // 2. Mark status in DB as ended (idempotent; catch if already deleted)
+      await prisma.room.update({
+        where: { id: roomId },
+        data: { status: 'ended' },
+      }).catch(() => {});
+
+      syncEngine.removeRoom(roomId);
+      await this.cleanupRoomMedia(roomId);
     });
-    syncEngine.removeRoom(roomId);
-    await this.cleanupRoomMedia(roomId);
+
+    this.activeTerminationLocks.set(roomId, terminationPromise);
+
+    try {
+      await terminationPromise;
+    } finally {
+      this.activeTerminationLocks.delete(roomId);
+    }
   }
 
   async isRoomActive(roomId: string): Promise<boolean> {
@@ -675,7 +725,7 @@ export class RoomManager {
       where: { id: roomId },
       select: { status: true },
     });
-    return !!room && room.status !== 'ended';
+    return !!room && room.status === 'active';
   }
 
   /**
@@ -728,8 +778,15 @@ export class RoomManager {
     const room = await this.getRoomInfo(roomId);
     if (!room) return null;
 
+    const me = await prisma.participant.findUnique({
+      where: { roomId_sessionId: { roomId, sessionId } },
+      select: { id: true },
+    });
     const participants = await this.getParticipants(roomId);
-    const me = participants.find((p) => p.sessionId === sessionId);
+    if (me) {
+      const ownParticipant = participants.find((p) => p.id === me.id);
+      if (ownParticipant) ownParticipant.sessionId = sessionId;
+    }
     const now = Date.now();
     const { playback } = syncEngine.getSnapshot(roomId, now);
 
@@ -739,7 +796,7 @@ export class RoomManager {
       playback,
       serverTimestamp: now,
       myParticipantId: me?.id || '',
-      isHost: room.hostSessionId === sessionId,
+      isHost: await this.isHost(roomId, sessionId),
     };
   }
 }

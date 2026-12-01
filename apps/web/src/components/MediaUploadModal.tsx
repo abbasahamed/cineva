@@ -1,5 +1,5 @@
 import React, { useState, useRef } from 'react';
-import { X, UploadCloud, Film, CheckCircle2, AlertCircle, Tv } from 'lucide-react';
+import { X, UploadCloud, Film, CheckCircle2, AlertCircle } from 'lucide-react';
 import { uploadMedia } from '../services/api.js';
 import { useToast } from './Toast.js';
 

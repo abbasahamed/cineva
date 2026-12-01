@@ -8,7 +8,6 @@ import {
   Captions,
   Maximize,
   Users,
-  Zap,
   RefreshCw,
   Video,
   Languages,

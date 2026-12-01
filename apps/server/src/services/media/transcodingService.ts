@@ -311,7 +311,8 @@ export class TranscodingService {
 
       let stderrOutput = '';
       ffmpeg.stderr.on('data', (chunk: Buffer) => {
-        stderrOutput += chunk.toString('utf-8');
+        // Only the tail is used for error reports; keep it bounded for multi-hour encodes.
+        stderrOutput = (stderrOutput + chunk.toString('utf-8')).slice(-8192);
       });
 
       ffmpeg.on('error', (err) => {
@@ -356,28 +357,74 @@ export class TranscodingService {
   }
 
   /**
-   * Cancels a running transcoding job and cleans up partial output.
+   * Helper to await process exit/close with a bounded fallback timeout.
    */
-  cancelJob(jobId: string): boolean {
+  static async waitForProcessExit(proc: ChildProcess, timeoutMs = 2000): Promise<boolean> {
+    if (proc.exitCode !== null) {
+      return true;
+    }
+    return new Promise<boolean>((resolve) => {
+      let timer: NodeJS.Timeout | null = null;
+      let settled = false;
+
+      const finish = () => {
+        if (!settled) {
+          settled = true;
+          if (timer) clearTimeout(timer);
+          proc.removeListener('exit', finish);
+          proc.removeListener('close', finish);
+          proc.removeListener('error', finish);
+          resolve(true);
+        }
+      };
+
+      proc.once('exit', finish);
+      proc.once('close', finish);
+      proc.once('error', finish);
+
+      if (proc.exitCode !== null) {
+          finish();
+        return;
+      }
+
+      timer = setTimeout(() => {
+        logger.warn('[TranscodingService] Child process exit wait timed out; preserving files');
+        if (!settled) { settled = true; if (timer) clearTimeout(timer); resolve(false); }
+      }, timeoutMs);
+    });
+  }
+
+  /**
+   * Cancels a running transcoding job and cleans up partial output.
+   * Returns a promise that resolves after the process has fully exited or reached the fallback timeout.
+   */
+  async cancelJob(jobId: string): Promise<boolean> {
     const proc = this.activeProcesses.get(jobId);
     const outputPath = this.activeJobOutputs.get(jobId);
     if (proc) {
-      proc.kill('SIGKILL');
       this.activeProcesses.delete(jobId);
       this.activeJobOutputs.delete(jobId);
-      if (outputPath) {
+
+      try {
+        proc.kill('SIGKILL');
+      } catch (err: any) {
+        logger.warn(`[TranscodingService] Error sending SIGKILL to job ${jobId}: ${err?.message}`);
+      }
+
+      const exited = await TranscodingService.waitForProcessExit(proc);
+
+      if (outputPath && exited) {
         tempFileLifecycle.unregisterActiveFile(outputPath);
         tempFileLifecycle.safeDeleteFile(outputPath, true);
       }
-      return true;
+      return exited;
     }
     return false;
   }
 
-  cancelAllJobs(): void {
-    for (const jobId of Array.from(this.activeProcesses.keys())) {
-      this.cancelJob(jobId);
-    }
+  async cancelAllJobs(): Promise<void> {
+    const jobs = Array.from(this.activeProcesses.keys());
+    await Promise.all(jobs.map((jobId) => this.cancelJob(jobId)));
   }
 }
 
